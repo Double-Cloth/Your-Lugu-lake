@@ -1,9 +1,3 @@
 {
-  "hotels": [
-    {
-      "name": "暂无酒店信息",
-      "price": "暂无报价信息",
-      "description": "敬请期待后续更新"
-    }
-  ]
+  "hotels": []
 }
