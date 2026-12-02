@@ -2,6 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
+@font-face {
+  font-family: "Lugu Cover";
+  src: url("/fonts/lugu-cover.woff2") format("woff2");
+  font-display: swap;
+  font-weight: 400;
+}
 :root:root {
   --paper: #faf8f2;
   --surface: #fffefa;
@@ -61,7 +67,9 @@ svg { flex-shrink: 0; }
 .profile-link, .text-link, .return-link, .lake-action, .hero-link { display: inline-flex; align-items: center; justify-content: center; gap: 9px; }
 .profile-link { border: 1px solid #abbab0; color: var(--ink); border-radius: 24px; padding: 8px 17px; font-size: 13px; }
 .profile-link:hover, .profile-link.active { background: #e9eee5; }
-.mobile-links { display: none; }
+.mobile-links, .mobile-assistant-slot { display: none; }
+.lake-wordmark strong { font-family: "Lugu Cover", var(--font-display); }
+.destination-home { --font-display: "Lugu Cover", "LXGW WenKai", "Songti SC", "SimSun", serif; }
 .lake-hero { position: relative; isolation: isolate; background: #4c4239; color: white; }
 .hero-photo, .hero-shade { position: absolute; inset: 0; width: 100%; height: 100%; }
 .hero-photo { z-index: -2; object-fit: cover; object-position: 50% 31%; }
@@ -176,6 +184,10 @@ svg { flex-shrink: 0; }
 @media (max-width: 720px) {
   .content-width, .header-inner, .hero-inner { width: calc(100% - 40px); }
   .header-inner { height: 61px; }
+  .site-header { position: sticky; top: 0; padding-top: env(safe-area-inset-top); z-index: 9; }
+  html { scroll-padding-top: calc(74px + env(safe-area-inset-top)); }
+  .header-inner .profile-link { display: none; }
+  .mobile-assistant-slot { display: flex; align-items: center; }
   .lake-emblem { width: 32px; height: 37px; }
   .lake-emblem svg:first-child { width: 23px; height: 18px; }
   .lake-emblem svg:last-child { width: 23px; height: 10px; }
@@ -195,7 +207,7 @@ svg { flex-shrink: 0; }
   .hero-foot { bottom: 12px; gap: 4px; }
   .hero-controls { gap: 6px; }
   .photo-caption { display: none; }
-  .hero-controls button { width: 35px; height: 35px; }
+  .hero-controls button { width: 44px; height: 44px; }
   .theme-strip { grid-template-columns: repeat(2,1fr); padding: 10px 0; gap: 0; }
   .theme-strip a { padding: 10px 8px 10px 14px; }
   .theme-strip a:nth-child(odd) { border: 0; padding-left: 0; }
@@ -219,6 +231,9 @@ svg { flex-shrink: 0; }
   .travel-services h2 { width: 100%; }
   .service-options { gap: 18px; flex-wrap: wrap; }
   .service-options button { font-size: 12px; gap: 5px; }
+  .text-link, .return-link, .service-options button, .directory-filters button, .nearby-details summary, .eco-species summary { min-height: 44px; align-content: center; }
+  .directory-search input, .glass-input input { font-size: 16px; }
+  .hero-link { min-height: 44px; }
   .destination-footer { font-size: 11px; }
   .destination-footer span { font-size: 12px; }
   .directory-search { width: 100%; }
@@ -227,6 +242,10 @@ svg { flex-shrink: 0; }
   .eco-hero { grid-template-columns: 1fr; }
   .eco-hero > div { padding-block: 20px; }
   .eco-hero > div > svg { display: none; }
+}
+@media (max-height: 460px) and (orientation: landscape) {
+  .site-header { position: static; }
+  html { scroll-padding-top: 10px; }
 }
 @media (max-width: 365px) {
   .section-english { display: none; }

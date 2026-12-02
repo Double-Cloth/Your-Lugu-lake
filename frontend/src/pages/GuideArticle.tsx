@@ -29,7 +29,7 @@ export function BackLink({ panel = "home" }: { panel?: string }) {
   const [path, label] = backDestinations[panel] || backDestinations.global;
   const fromSearch = useLocation().state?.fromSearch;
   const search = path === "/explore" && typeof fromSearch === "string" && fromSearch.startsWith("?") ? fromSearch : "";
-  return <Link className="guide-back" to={{ pathname: path, search }}>
+  return <Link className="guide-back" to={{ pathname: path, search }} state={path === "/explore" ? { returnToDirectory: true } : null}>
     <ArrowLeft size={16} aria-hidden="true" />{label}
   </Link>;
 }

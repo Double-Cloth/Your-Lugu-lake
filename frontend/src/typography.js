@@ -9,9 +9,9 @@ export function canvasFont({ weight = 400, size = 16, family = UI_FONT, style = 
 export async function loadBrandFonts(specs = []) {
   if (typeof document === "undefined" || !document.fonts) return;
   try {
-    await Promise.all(specs.map(({ text = "泸沽湖", ...options }) =>
-      document.fonts.load(canvasFont(options), text)
-    ));
+    await Promise.all(
+      specs.map(({ text = "泸沽湖", ...options }) => document.fonts.load(canvasFont(options), text)),
+    );
   } catch {
     // 离线时 Canvas 仍可使用系统字体绘制海报。
   }
