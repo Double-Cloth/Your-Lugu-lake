@@ -161,4 +161,8 @@
   .guide-templates button { display: block; align-content: start; border: 1px solid var(--line); border-radius: 3px; padding: 10px; }
   .guide-templates small { line-height: 1.5; }
   .guide-templates svg { display: none; }
+  .guide-choice > span, .guide-feedback a { min-height: 44px; }
+  .guide-photo-controls button { width: 44px; height: 44px; }
+  .guide-note textarea { font-size: 16px; scroll-margin-block: 75px; }
+  .guide-planner-form .guide-primary { scroll-margin-block-end: calc(75px + env(safe-area-inset-bottom)); }
 }

@@ -4,7 +4,7 @@ import { ArrowRight, ChevronDown, Headphones, Map, Route } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { isAxiosError } from "axios";
 import { buildAssetUrl, fetchLocations, generateRoute, getUserToken } from "../api";
-import { buildUserProfilePath } from "../auth";
+import { buildUserProfilePath, getUserSessionUsername, hasUserSession } from "../auth";
 import { GuideLink, PhotoSpread } from "./GuideArticle";
 
 const choices = {
@@ -37,6 +37,7 @@ const templates = [
 
 interface Stop { time?: string; location: string; stay_minutes?: number | string; highlight?: string }
 interface CultureSeed {
+  owner?: string;
   route_id?: number | string;
   saved?: boolean;
   created_at?: string;
@@ -46,10 +47,10 @@ interface CultureSeed {
   };
 }
 
-function restoreProfile(seed?: CultureSeed): Profile {
+function restoreProfile(saved?: Partial<Profile>): Profile {
   const profile = { ...defaultProfile };
   for (const field of Object.keys(defaultProfile) as Field[]) {
-    const value = seed?.route?.travel_profile?.[field];
+    const value = saved?.[field];
     if (value && Object.hasOwn(choices[field].options, value)) profile[field] = value;
   }
   return profile;
@@ -57,6 +58,49 @@ function restoreProfile(seed?: CultureSeed): Profile {
 
 function readText(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+interface RouteDraft {
+  profile: Profile;
+  need: string;
+  templateId: string;
+  entryKey: string;
+}
+
+const guestDraftKey = "lugu.route-draft.guest";
+
+function draftKeyForUser() {
+  if (!hasUserSession()) return guestDraftKey;
+  const username = getUserSessionUsername();
+  return username ? "lugu.route-draft.user." + username : "";
+}
+
+function readDraft(key: string): RouteDraft | null {
+  if (!key) return null;
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key) || "null");
+    if (!value || typeof value !== "object" || !value.profile) return null;
+    return {
+      profile: restoreProfile(value.profile),
+      need: typeof value.need === "string" ? value.need : "",
+      templateId: templates.some((template) => template.id === value.templateId) ? value.templateId : "",
+      entryKey: readText(value.entryKey),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function storeDraft(key: string, draft: RouteDraft | null) {
+  if (!key) return false;
+  try {
+    if (draft) sessionStorage.setItem(key, JSON.stringify(draft));
+    else sessionStorage.removeItem(key);
+    return true;
+  } catch {
+    // 存储受限时继续使用当前表单。
+    return false;
+  }
 }
 
 function routeStops(seed?: CultureSeed | null): Stop[] {
@@ -95,10 +139,21 @@ function AudioGuides() {
   </details>;
 }
 
-function CulturePlanner({ seed }: { seed?: CultureSeed }) {
-  const [profile, setProfile] = useState(() => restoreProfile(seed));
-  const [need, setNeed] = useState(() => readText(seed?.route?.custom_need));
-  const [templateId, setTemplateId] = useState(() => seed?.route?.inspiration_template?.id || "");
+function CulturePlanner({ seed, storageKey, entryKey, resumeLogin }: {
+  seed?: CultureSeed; storageKey: string; entryKey: string; resumeLogin: boolean;
+}) {
+  const [draft, setDraft] = useState<RouteDraft>(() => {
+    const saved = readDraft(storageKey);
+    // 同一段浏览历史刷新时恢复已编辑内容；从个人中心再次打开时以所选路线为准。
+    if (seed?.route && saved?.entryKey !== entryKey) return {
+      profile: restoreProfile(seed.route.travel_profile), need: readText(seed.route.custom_need),
+      templateId: readText(seed.route.inspiration_template?.id), entryKey,
+    };
+    return (resumeLogin ? readDraft(guestDraftKey) : null) || saved || {
+      profile: { ...defaultProfile }, need: "", templateId: "", entryKey,
+    };
+  });
+  const { profile, need, templateId } = draft;
   const [plan, setPlan] = useState<CultureSeed | null>(seed?.route ? seed : null);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -113,6 +168,16 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    if (!resumeLogin || !readDraft(guestDraftKey)) return;
+    if (storeDraft(storageKey, draft)) storeDraft(guestDraftKey, null);
+  }, [resumeLogin, storageKey, draft]);
+
+  function updateDraft(changes: Partial<RouteDraft>) {
+    const next = { ...draft, ...changes, entryKey };
+    setDraft(next);
+    storeDraft(storageKey, next);
+  }
 
   async function createRoute(event?: FormEvent) {
     event?.preventDefault();
@@ -121,6 +186,7 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
     setLoading(true);
     setFeedback("");
     setNeedsLogin(false);
+    const submittedDraft = JSON.stringify(readDraft(storageKey));
     const selected = templates.find((item) => item.id === templateId);
     const fieldLabels = (Object.keys(choices) as Field[]).map((field) => {
       const options: Record<string, string> = choices[field].options;
@@ -136,8 +202,13 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
         ...profile, template_id: selected?.id || null, template_title: selected?.title || null,
         custom_need: need.trim() || null, requirement_text: requirement,
       }, getUserToken());
+      const hasStops = routeStops(result).length > 0;
+      // 请求返回时，游客可能已经离开表单、开始编辑另一份草稿。
+      if (hasStops && JSON.stringify(readDraft(storageKey)) === submittedDraft) {
+        storeDraft(storageKey, null);
+      }
       if (!mounted.current) return;
-      if (!routeStops(result).length) {
+      if (!hasStops) {
         setFeedback("这次生成的路线没有游览站点，请再试一次。");
         return;
       }
@@ -172,7 +243,7 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
         <h2>灵感模板</h2>
         <div className="guide-templates">{templates.map((template) => <button type="button" key={template.id}
           aria-pressed={template.id === templateId} disabled={loading}
-          onClick={() => { setTemplateId(template.id); setProfile(template.profile); setNeed(template.need); }}>
+          onClick={() => updateDraft({ templateId: template.id, profile: template.profile, need: template.need })}>
           <span><strong>{template.title}</strong><small>{template.hint}</small></span><ArrowRight size={17} aria-hidden="true" />
         </button>)}</div>
       </section>
@@ -181,16 +252,17 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
           <legend>{choices[field].title}</legend><div>{Object.entries(choices[field].options).map(([value, label]) =>
             <label className="guide-choice" key={value}>
               <input type="radio" name={field} value={value} checked={profile[field] === value}
-                onChange={() => { setTemplateId(""); setProfile((previous) => ({ ...previous, [field]: value })); }} />
+                onChange={() => updateDraft({ templateId: "", profile: { ...profile, [field]: value } })} />
               <span>{label}</span>
             </label>
           )}</div>
         </fieldset>)}
         <label className="guide-note"><span>额外需求 <small>选填</small></span>
-          <textarea rows={2} value={need} disabled={loading} onChange={(event) => setNeed(event.target.value)} placeholder="例如，想多听母系家庭的故事，尽量少走台阶。" />
+          <textarea rows={2} value={need} disabled={loading} onChange={(event) => updateDraft({ need: event.target.value })} placeholder="例如，想多听母系家庭的故事，尽量少走台阶。" />
         </label>
         <button className="guide-primary" type="submit" disabled={loading}><Route size={18} aria-hidden="true" />{loading ? "正在生成路线…" : "生成文化路线"}</button>
-        <div role="status" className="guide-feedback">{feedback}{needsLogin && <Link to={buildUserProfilePath()}>去登录<ArrowRight size={15} aria-hidden="true" /></Link>}</div>
+        <div role="status" className="guide-feedback">{feedback}{needsLogin && <Link to={buildUserProfilePath()}
+          state={{ resumeGuide: true, resumeGuestDraft: storageKey === guestDraftKey }}>去登录<ArrowRight size={15} aria-hidden="true" /></Link>}</div>
       </section>
     </form>
     {stops.length > 0 && <div className="guide-route-result" ref={resultRef} tabIndex={-1}>
@@ -215,5 +287,19 @@ function CulturePlanner({ seed }: { seed?: CultureSeed }) {
 
 export default function GuidePage() {
   const location = useLocation();
-  return <CulturePlanner key={location.key} seed={location.state?.cultureSeed} />;
+  const [storageKey, setStorageKey] = useState(draftKeyForUser);
+  useEffect(() => {
+    const refresh = () => setStorageKey(draftKeyForUser());
+    window.addEventListener("lugu:user-session-changed", refresh);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      window.removeEventListener("lugu:user-session-changed", refresh);
+      window.removeEventListener("pageshow", refresh);
+    };
+  }, []);
+  const seed = location.state?.cultureSeed;
+  const owner = getUserSessionUsername();
+  const resumeLogin = !!owner && location.state?.resumeGuestDraft === true && location.state?.resumeGuideOwner === owner;
+  return <CulturePlanner key={location.key + storageKey} storageKey={storageKey} entryKey={location.key}
+    seed={!seed?.owner || seed.owner === owner ? seed : undefined} resumeLogin={resumeLogin} />;
 }
