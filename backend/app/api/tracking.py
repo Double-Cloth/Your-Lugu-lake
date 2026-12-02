@@ -1,6 +1,8 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.api.deps import csrf_protect, get_current_user
@@ -22,20 +24,11 @@ def _normalize_tracking_state(state_json: dict | None) -> dict:
     return {
         "tracking": bool(source.get("tracking", False)),
         "gps": {
-            "lat": str(gps.get("lat") or ""),
-            "lon": str(gps.get("lon") or ""),
+            "lat": str(gps["lat"]) if gps.get("lat") is not None else "",
+            "lon": str(gps["lon"]) if gps.get("lon") is not None else "",
         },
         "track_points": normalized_points[-TRACK_POINTS_LIMIT:],
     }
-
-
-def _get_or_create_tracking_state(db: Session, user: User) -> UserTrackingState:
-    row = db.query(UserTrackingState).filter(UserTrackingState.user_id == user.id).first()
-    if row is None:
-        row = UserTrackingState(user_id=user.id, state_json={"tracking": False, "gps": {"lat": "", "lon": ""}, "track_points": []})
-        db.add(row)
-        db.flush()
-    return row
 
 
 @router.get("/me", response_model=TrackingStateResponse)
@@ -43,7 +36,9 @@ def get_my_tracking_state(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    row = _get_or_create_tracking_state(db, user)
+    row = db.query(UserTrackingState).filter_by(user_id=user.id).first()
+    if row is None:
+        return TrackingStateResponse()
     normalized = _normalize_tracking_state(row.state_json)
     return TrackingStateResponse(
         tracking=normalized["tracking"],
@@ -59,7 +54,13 @@ def update_my_tracking_state(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    row = _get_or_create_tracking_state(db, user)
+    # 并发首次保存只创建一行；现有轨迹在持锁后读取，避免不同设备互相覆盖。
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    db.execute(
+        insert(UserTrackingState).values(user_id=user.id, state_json={})
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    row = db.query(UserTrackingState).filter_by(user_id=user.id).with_for_update().one()
     current_state = _normalize_tracking_state(row.state_json)
 
     incoming_points = normalize_track_points([

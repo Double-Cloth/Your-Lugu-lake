@@ -1,9 +1,11 @@
 import json
-from datetime import datetime
+import shutil
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from PIL import Image, UnidentifiedImageError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import csrf_protect, get_current_user
@@ -51,9 +53,13 @@ def _ensure_unspecified_location(db: Session) -> Location:
         audio_url="",
         qr_code_url="",
     )
-    db.add(location)
-    db.flush()
-    return location
+    try:
+        with db.begin_nested():
+            db.add(location)
+            db.flush()
+        return location
+    except IntegrityError:
+        return db.query(Location).filter_by(name="未指定景点").one()
 
 
 def _resolve_location_for_checkin(
@@ -70,12 +76,15 @@ def _resolve_location_for_checkin(
         raise ValueError("景点不存在，请检查景点ID")
 
     if gps_lat is not None and gps_lon is not None:
-        candidates = db.query(Location).all()
-        if candidates:
-            return min(
-                candidates,
-                key=lambda item: ((float(item.latitude) - gps_lat) ** 2 + (float(item.longitude) - gps_lon) ** 2),
-            )
+        lat_delta = Location.latitude - gps_lat
+        lon_delta = Location.longitude - gps_lon
+        distance = lat_delta * lat_delta + lon_delta * lon_delta
+        nearest = (
+            db.query(Location).filter(Location.name != "未指定景点")
+            .order_by(distance, Location.id).first()
+        )
+        if nearest is not None:
+            return nearest
 
     if str(mood_text or "").strip():
         return _ensure_unspecified_location(db)
@@ -84,14 +93,31 @@ def _resolve_location_for_checkin(
 
 
 def _save_upload_file(upload_dir: Path, file: UploadFile) -> str:
-    original_name = Path(str(file.filename or "upload.jpg")).name
-    suffix = Path(original_name).suffix.lower()
-    if not suffix or len(suffix) > 10:
-        suffix = ".jpg"
-    safe_name = f"{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')}_{uuid4().hex}{suffix}"
+    file.file.seek(0, 2)
+    if file.file.tell() > 12 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="每张照片须小于或等于 12 MB")
+    file.file.seek(0)
+    try:
+        with Image.open(file.file) as image:
+            suffix = {
+                "JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp",
+                "GIF": ".gif", "BMP": ".bmp", "AVIF": ".avif",
+            }.get(image.format)
+            if not suffix:
+                raise HTTPException(status_code=422, detail="请选择 JPG、PNG、WebP、GIF、BMP 或 AVIF 照片")
+            image.verify()
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=422, detail="照片无法读取，请重新选择") from exc
+
+    file.file.seek(0)
+    safe_name = f"{uuid4().hex}{suffix}"
     target = upload_dir / safe_name
-    with target.open("wb") as f:
-        f.write(file.file.read())
+    try:
+        with target.open("xb") as output:
+            shutil.copyfileobj(file.file, output, length=256 * 1024)
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
     return f"/uploads/{safe_name}"
 
 
@@ -128,8 +154,8 @@ def _build_footprint_payload(row: Footprint, media_map: dict[int, list[str]]) ->
 @router.post("")
 def create_footprint(
     location_id: int | None = Form(default=None),
-    gps_lat: float | None = Form(default=None),
-    gps_lon: float | None = Form(default=None),
+    gps_lat: float | None = Form(default=None, ge=-90, le=90),
+    gps_lon: float | None = Form(default=None, ge=-180, le=180),
     mood_text: str = Form(""),
     qr_content: str | None = Form(default=None),
     photo: UploadFile | None = File(default=None),
@@ -137,6 +163,8 @@ def create_footprint(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    if (gps_lat is None) != (gps_lon is None):
+        raise HTTPException(status_code=422, detail="经纬度必须同时提供")
     try:
         matched_location = _resolve_location_for_checkin(db, location_id, gps_lat, gps_lon, mood_text)
     except ValueError as exc:
@@ -152,25 +180,32 @@ def create_footprint(
 
     upload_items = _merge_uploads(photo, photos)
     photo_urls: list[str] = []
-    for item in upload_items:
-        photo_urls.append(_save_upload_file(upload_dir, item))
-    primary_photo_url = photo_urls[0] if photo_urls else ""
+    if len(upload_items) > 9:
+        raise HTTPException(status_code=422, detail="每次打卡最多可上传 9 张照片")
+    try:
+        for item in upload_items:
+            photo_urls.append(_save_upload_file(upload_dir, item))
+        primary_photo_url = photo_urls[0] if photo_urls else ""
 
-    footprint = Footprint(
-        user_id=user.id,
-        location_id=matched_location.id,
-        gps_lat=gps_lat if gps_lat is not None else 0.0,
-        gps_lon=gps_lon if gps_lon is not None else 0.0,
-        mood_text=mood_text,
-        photo_url=primary_photo_url,
-    )
-    db.add(footprint)
-    db.flush()
+        footprint = Footprint(
+            user_id=user.id,
+            location_id=matched_location.id,
+            gps_lat=gps_lat if gps_lat is not None else 0.0,
+            gps_lon=gps_lon if gps_lon is not None else 0.0,
+            mood_text=mood_text,
+            photo_url=primary_photo_url,
+        )
+        db.add(footprint)
+        db.flush()
+        for url in photo_urls:
+            db.add(FootprintMedia(footprint_id=footprint.id, media_url=url))
+        db.commit()
+    except Exception:
+        db.rollback()
+        for url in photo_urls:
+            (upload_dir / Path(url).name).unlink(missing_ok=True)
+        raise
 
-    for url in photo_urls:
-        db.add(FootprintMedia(footprint_id=footprint.id, media_url=url))
-
-    db.commit()
     db.refresh(footprint)
     return {
         "id": footprint.id,

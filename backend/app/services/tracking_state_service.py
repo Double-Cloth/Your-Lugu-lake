@@ -8,7 +8,7 @@ def parse_point_timestamp(raw_value: object) -> int | None:
         return None
     try:
         value = int(float(raw_value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if value > 0 else None
 
@@ -23,7 +23,9 @@ def normalize_track_points(points_source: object) -> list[dict]:
         try:
             lat = float(point.get("lat"))
             lon = float(point.get("lon"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             continue
         normalized_points.append({
             "lat": lat,

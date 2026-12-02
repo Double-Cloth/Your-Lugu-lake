@@ -16,11 +16,15 @@ function getStorageKey(username) {
 	return `${STORAGE_PREFIX}${normalizedUsername}`;
 }
 
+function hasCoordinate(value, limit) {
+	if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return false;
+	const number = Number(value);
+	return Number.isFinite(number) && Math.abs(number) <= limit;
+}
+
 function normalizeGps(gps) {
-	return {
-		lat: gps?.lat !== undefined && gps?.lat !== null ? String(gps.lat) : "",
-		lon: gps?.lon !== undefined && gps?.lon !== null ? String(gps.lon) : "",
-	};
+	if (!hasCoordinate(gps?.lat, 90) || !hasCoordinate(gps?.lon, 180)) return { lat: "", lon: "" };
+	return { lat: String(gps.lat), lon: String(gps.lon) };
 }
 
 function normalizeTrackPoints(trackPoints) {
@@ -30,15 +34,14 @@ function normalizeTrackPoints(trackPoints) {
 
 	const normalized = trackPoints
 		.map((point) => {
-			const lat = Number(point?.lat);
-			const lon = Number(point?.lon);
-			if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+			if (!hasCoordinate(point?.lat, 90) || !hasCoordinate(point?.lon, 180)) {
 				return null;
 			}
+			const timestamp = Number(point.t);
 			return {
-				lat,
-				lon,
-				t: Number.isFinite(Number(point?.t)) ? Number(point.t) : Date.now(),
+				lat: Number(point.lat),
+				lon: Number(point.lon),
+				t: Number.isFinite(timestamp) && timestamp > 0 ? Math.trunc(timestamp) : Date.now(),
 			};
 		})
 		.filter(Boolean);
@@ -162,6 +165,7 @@ export function setTrackingActive(username, tracking) {
 }
 
 export function setTrackingLocation(username, lat, lon) {
+	if (!hasCoordinate(lat, 90) || !hasCoordinate(lon, 180)) return getTrackingState(username);
 	return setTrackingState(username, (currentState) => ({
 		...currentState,
 		gps: {
@@ -192,6 +196,7 @@ export function toTrackingApiPayload(state) {
 }
 
 export function recordTrackingPoint(username, lat, lon) {
+	if (!hasCoordinate(lat, 90) || !hasCoordinate(lon, 180)) return getTrackingState(username);
 	return setTrackingState(username, (currentState) => ({
 		...currentState,
 		tracking: true,
@@ -199,10 +204,10 @@ export function recordTrackingPoint(username, lat, lon) {
 			lat: String(lat),
 			lon: String(lon),
 		},
-		trackPoints: normalizeTrackPoints([
-			...normalizeTrackPoints(currentState.trackPoints),
+		trackPoints: [
+			...currentState.trackPoints,
 			{ lat: Number(lat), lon: Number(lon), t: Date.now() },
-		]),
+		],
 		updatedAt: new Date().toISOString(),
 	}));
 }

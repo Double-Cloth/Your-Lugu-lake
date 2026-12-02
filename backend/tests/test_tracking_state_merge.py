@@ -6,6 +6,8 @@ def test_normalize_track_points_filters_invalid_rows():
         {"lat": "27.8", "lon": "100.1", "t": "1710000000000"},
         {"lat": None, "lon": 100.2, "t": 1710000001000},
         {"lat": "bad", "lon": "bad", "t": "bad"},
+        {"lat": "NaN", "lon": 100.2},
+        {"lat": 27.8, "lon": 181},
         "not-a-dict",
     ])
 

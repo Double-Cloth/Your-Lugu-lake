@@ -9,8 +9,8 @@ class TrackingGpsState(BaseModel):
 
 
 class TrackingPoint(BaseModel):
-    lat: float
-    lon: float
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
     t: int | None = None
 
 
