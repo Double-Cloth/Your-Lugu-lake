@@ -6,6 +6,8 @@ import { fetchKnowledgeBaseCommonPage } from "../api";
 import "./guide-pages.css";
 
 interface TopicData {
+  coverImage?: string;
+  coverAlt?: string;
   title?: string;
   name?: string;
   description?: string;
@@ -129,7 +131,7 @@ export function TopicArticle({ slug }: { slug: keyof typeof topics }) {
         {data.subtitle && <p className="guide-subtitle">{data.subtitle}</p>}
         {data.description && <p className="guide-intro">{data.description}</p>}
       </header>
-      <PhotoSpread images={[topic.photo]} alt={topic.alt} />
+      <PhotoSpread images={[data.coverImage || topic.photo]} alt={data.coverAlt || topic.alt} />
     </div>
     <div className="guide-columns">
       {(details.introduction || details.highlights?.length) ? <section className="guide-section"><h2>{sections.highlightsTitle || "值得留意"}</h2>

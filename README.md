@@ -7,7 +7,7 @@
 使用 Docker Compose 从仓库根目录运行。首次启动请根据 `.env.example` 创建 `.env`，并设置 `POSTGRES_PASSWORD`、`SECRET_KEY`、`SEED_ADMIN_USERNAME` 和 `SEED_ADMIN_PASSWORD`。
 
 ```powershell
-Copy-Item .env.example .env  # 仅在尚未创建 .env 时执行
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up --build
 ```
 
