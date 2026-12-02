@@ -79,7 +79,10 @@ def get_current_user(
     if not username:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
 
-    user = db.query(User).filter(User.username == username).first()
+    query = db.query(User).filter(User.username == username)
+    if "uid" in payload:
+        query = query.filter(User.id == payload["uid"])
+    user = query.first()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
     return user

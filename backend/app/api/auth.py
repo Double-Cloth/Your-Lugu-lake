@@ -3,6 +3,7 @@ from secrets import token_urlsafe
 from threading import Lock
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import csrf_protect, get_current_user
@@ -190,6 +191,16 @@ def password_public_key() -> PasswordPublicKeyResponse:
     return PasswordPublicKeyResponse(enabled=True, public_key=public_key_pem)
 
 
+def _commit_account(db: Session, username: str) -> None:
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if db.query(User.id).filter(User.username == username).first():
+            raise HTTPException(status_code=400, detail="Username exists") from exc
+        raise
+
+
 @router.post("/register", response_model=SessionResponse)
 def register(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)):
     exists = db.query(User).filter(User.username == payload.username).first()
@@ -204,9 +215,9 @@ def register(payload: RegisterRequest, response: Response, db: Session = Depends
         role="user",
     )
     db.add(user)
-    db.commit()
+    _commit_account(db, user.username)
 
-    token = create_access_token(user.username, user.role)
+    token = create_access_token(user.username, user.role, user_id=user.id)
     _clear_all_session_cookies(response)
     _set_session_cookie(response, user, token)
     _set_csrf_cookie(response)
@@ -230,7 +241,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     _clear_login_failure_state(attempt_key)
-    token = create_access_token(user.username, user.role)
+    token = create_access_token(user.username, user.role, user_id=user.id)
     _clear_all_session_cookies(response)
     _set_session_cookie(response, user, token)
     _set_csrf_cookie(response)
@@ -262,11 +273,13 @@ def me(response: Response, request: Request, user: User = Depends(get_current_us
 @router.put("/me", response_model=UserProfileOut)
 def update_me(
     payload: UserProfileUpdateRequest,
+    response: Response,
     db: Session = Depends(get_db),
     _csrf_ok: None = Depends(csrf_protect),
     user: User = Depends(get_current_user),
 ):
-    if payload.username and payload.username != user.username:
+    renamed = bool(payload.username and payload.username != user.username)
+    if renamed:
         exists = db.query(User).filter(User.username == payload.username).first()
         if exists:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username exists")
@@ -276,8 +289,11 @@ def update_me(
         plain_password = _normalize_password_length(_resolve_transport_password(payload.password))
         user.password_hash = get_password_hash(plain_password)
 
-    db.commit()
+    _commit_account(db, user.username)
     db.refresh(user)
+    if renamed:
+        token = create_access_token(user.username, user.role, user_id=user.id)
+        _set_session_cookie(response, user, token)
 
     return UserProfileOut(
         id=user.id,
