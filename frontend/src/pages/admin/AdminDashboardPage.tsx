@@ -1,8 +1,9 @@
 // @ts-nocheck
 import { useEffect, useState, useRef } from "react";
-import { Button, Card, DotLoading, Input, Popup, Selector, Toast, Tabs, List } from "antd-mobile";
+import { Input, Popup, Selector, Toast, Tabs } from "antd-mobile";
 import { useNavigate } from "react-router-dom";
-import { ImmersivePage, CardComponent, ButtonComponent, GlassInput } from "../../components/SharedUI";
+import "../../traveler-tools.css";
+import { CardComponent, ButtonComponent, GlassInput } from "../../components/SharedUI";
 import LucideIcon from "../../components/LucideIcon";
 
 import {
@@ -28,7 +29,6 @@ import {
 	fetchAdminQrcodes,
 	regenerateAdminQrcode,
 	regenerateAllAdminQrcodes,
-	importLocationsFromFile,
 } from "../../api";
 import { clearAdminSession } from "../../auth";
 
@@ -38,12 +38,12 @@ const categoryOptions = [
 ];
 
 function isValidCoordinatePair(lat, lon) {
-	if (!lat || !lon || lat === "" || lon === "") {
+	if (lat == null || lon == null || String(lat).trim() === "" || String(lon).trim() === "") {
 		return false;
 	}
 	const latitude = Number(lat);
 	const longitude = Number(lon);
-	if (Number.isNaN(latitude) || Number.isNaN(longitude)) {
+	if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
 		return false;
 	}
 	if (latitude === 0 && longitude === 0) {
@@ -60,24 +60,7 @@ function getMapLinks(lat, lon) {
 	const latitude = Number(lat);
 	const longitude = Number(lon);
 
-	const staticUrl = `https://tile.openstreetmap.fr/hot/13/4393/2681.png`;
-	const mapTileUrl = `https://tile.openstreetmap.org/13/${getOsmTileX(longitude, 13)}/${getOsmTileY(latitude, 13)}.png`;
-	const webMapUrl = `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=13/${latitude}/${longitude}`;
-
-	return {
-		staticMapUrl: staticUrl,
-		webMapUrl: webMapUrl,
-		tileUrl: mapTileUrl,
-	};
-}
-
-function getOsmTileX(lon, zoom) {
-	return Math.floor(((lon + 180) / 360) * Math.pow(2, zoom));
-}
-
-function getOsmTileY(lat, zoom) {
-	const latRad = (lat * Math.PI) / 180;
-	return Math.floor((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * Math.pow(2, zoom));
+	return { webMapUrl: `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=13/${latitude}/${longitude}` };
 }
 
 const LOCATION_FILTER_STORAGE_KEY = "admin_location_filters_v1";
@@ -91,6 +74,11 @@ export default function AdminDashboardPage() {
 	const [activeTab, setActiveTab] = useState("overview");
 	const [users, setUsers] = useState([]);
 	const [userSearch, setUserSearch] = useState("");
+	const [appliedSearch, setAppliedSearch] = useState("");
+	const [page, setPage] = useState(1);
+	const [listTotal, setListTotal] = useState(0);
+	const [listLoading, setListLoading] = useState(false);
+	const [listError, setListError] = useState("");
 	const [userRoleFilter, setUserRoleFilter] = useState("");
 	const [locationSearch, setLocationSearch] = useState("");
 	const [locationCategoryFilter, setLocationCategoryFilter] = useState("");
@@ -104,23 +92,13 @@ export default function AdminDashboardPage() {
 	const [generatedPassword, setGeneratedPassword] = useState("");
 	const [footprints, setFootprints] = useState([]);
 	const [qrcodes, setQrcodes] = useState([]);
-	const [loading, setLoading] = useState(false);
+	const [loading, setLoading] = useState(true);
+	const [loggingOut, setLoggingOut] = useState(false);
+	const [loadError, setLoadError] = useState("");
+	const listRequest = useRef(0);
 	const [footprintStats, setFootprintStats] = useState(null);
 	const [selectedCreateKbSlug, setSelectedCreateKbSlug] = useState("");
-	const [importingFile, setImportingFile] = useState(false);
-	const [importResults, setImportResults] = useState(null);
-	const fileInputRef = useRef(null);
-
 	const [editForm, setEditForm] = useState({
-		name: "",
-		description: "",
-		audio_url: "",
-		latitude: "",
-		longitude: "",
-		category: "culture",
-		qr_code_url: "",
-	});
-	const [form, setForm] = useState({
 		name: "",
 		description: "",
 		audio_url: "",
@@ -131,7 +109,6 @@ export default function AdminDashboardPage() {
 	});
 	const navigate = useNavigate();
 
-	const createMap = getMapLinks(form.latitude, form.longitude);
 	const editMap = getMapLinks(editForm.latitude, editForm.longitude);
 	const selectedCreateKbLocation = (knowledgeBaseLocations || []).find((item) => item.slug === selectedCreateKbSlug) || null;
 	const createKbMap = getMapLinks(selectedCreateKbLocation?.latitude, selectedCreateKbLocation?.longitude);
@@ -149,7 +126,7 @@ export default function AdminDashboardPage() {
 
 		const latitude = Number(payload.latitude);
 		const longitude = Number(payload.longitude);
-		if (Number.isNaN(latitude) || Number.isNaN(longitude)) {
+		if (!String(payload.latitude).trim() || !String(payload.longitude).trim() || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
 			return "经纬度必须是数字";
 		}
 		if (latitude < -90 || latitude > 90) {
@@ -169,18 +146,22 @@ export default function AdminDashboardPage() {
 	async function loadDashboard(token) {
 		try {
 			setLoading(true);
+			setLoadError("");
 			const results = await Promise.allSettled([
 				fetchAdminStats(token),
 				fetchLocations(),
 				fetchKnowledgeBaseLocationsIndex(),
-				fetchAdminUsers(token, 1, 50, userSearch, userRoleFilter),
-				fetchAdminFootprints(token),
 				fetchFootprintStats(token),
-				fetchAdminQrcodes(token),
 			]);
 
-			const [statsRes, locsRes, kbLocsRes, usersRes, footprintsRes, statsFootprintRes, qrcodesRes] = results;
+			const [statsRes, locsRes, kbLocsRes, statsFootprintRes] = results;
 
+			if (statsRes.status === "rejected" && [401, 403].includes(statsRes.reason?.response?.status)) {
+				clearAdminSession();
+				navigate("/admin/login", { replace: true });
+				return;
+			}
+			if (results.some(result => result.status === "rejected")) setLoadError("部分管理数据加载失败，可以重新连接。");
 			if (statsRes.status === "fulfilled") setStats(statsRes.value);
 			if (locsRes.status === "fulfilled") setLocations(Array.isArray(locsRes.value) ? locsRes.value : []);
 			if (kbLocsRes.status === "fulfilled") {
@@ -190,18 +171,34 @@ export default function AdminDashboardPage() {
 					setSelectedCreateKbSlug(kbList[0].slug || "");
 				}
 			}
-			if (usersRes.status === "fulfilled") setUsers(usersRes.value?.data || []);
-			if (footprintsRes.status === "fulfilled") setFootprints(footprintsRes.value?.data || []);
 			if (statsFootprintRes.status === "fulfilled") setFootprintStats(statsFootprintRes.value);
-			if (qrcodesRes.status === "fulfilled") setQrcodes(qrcodesRes.value?.data || []);
+			if (["users", "footprints", "qrcodes"].includes(activeTab)) await loadList(token);
 		} finally {
 			setLoading(false);
 		}
 	}
 
-	async function reloadUsers(token) {
-		const userRes = await fetchAdminUsers(token, 1, 50, userSearch, userRoleFilter);
-		setUsers(userRes?.data || []);
+	async function loadList(token) {
+		const request = ++listRequest.current;
+		setListLoading(true);
+		setListError("");
+		try {
+			const result = activeTab === "users" ? await fetchAdminUsers(token, page, 20, appliedSearch, userRoleFilter)
+				: activeTab === "footprints" ? await fetchAdminFootprints(token, page, 20) : await fetchAdminQrcodes(token, page, 20);
+			if (request !== listRequest.current) return;
+			const total = Number(result?.total) || 0;
+			setListTotal(total);
+			const lastPage = Math.max(1, Math.ceil(total / 20));
+			if (page > lastPage) { setPage(lastPage); return; }
+			const rows = Array.isArray(result?.data) ? result.data : [];
+			if (activeTab === "users") setUsers(rows);
+			else if (activeTab === "footprints") setFootprints(rows);
+			else setQrcodes(rows);
+		} catch {
+			if (request === listRequest.current) setListError("列表暂时无法加载。");
+		} finally {
+			if (request === listRequest.current) setListLoading(false);
+		}
 	}
 
 	useEffect(() => {
@@ -239,17 +236,29 @@ export default function AdminDashboardPage() {
 			locationQrFilter,
 			locationSortBy,
 		};
-		window.localStorage.setItem(LOCATION_FILTER_STORAGE_KEY, JSON.stringify(payload));
+		try { window.localStorage.setItem(LOCATION_FILTER_STORAGE_KEY, JSON.stringify(payload)); } catch { /* 存储不可用时仍可使用筛选。 */ }
 	}, [locationSearch, locationCategoryFilter, locationStatusFilter, locationQrFilter, locationSortBy]);
 
 	useEffect(() => {
 		const token = getAdminToken();
-		if (!token) return;
-		void reloadUsers(token);
-	}, [userRoleFilter]);
+		if (!token || !["users", "footprints", "qrcodes"].includes(activeTab)) return;
+		void loadList(token);
+		return () => { listRequest.current += 1; };
+	}, [activeTab, page, appliedSearch, userRoleFilter]);
 
-	function logout() {
-		void logoutSession().catch(() => null);
+	async function logout() {
+		if (loggingOut) return;
+		setLoggingOut(true);
+		try {
+			await logoutSession();
+		} catch (error) {
+			if (error?.response?.status !== 401) {
+				Toast.show({ content: "退出失败，请检查网络后重试" });
+				return;
+			}
+		} finally {
+			setLoggingOut(false);
+		}
 		clearAdminSession();
 		navigate("/me", { replace: true });
 	}
@@ -262,15 +271,10 @@ export default function AdminDashboardPage() {
 		setLocationSortBy("name-asc");
 	}
 
-	async function handleSearchUsers() {
-		const token = getAdminToken();
-		if (!token) return;
-		try {
-			await reloadUsers(token);
-			Toast.show({ content: "已刷新游客列表" });
-		} catch {
-			Toast.show({ content: "加载游客失败" });
-		}
+	function handleSearchUsers() {
+		const keyword = userSearch.trim();
+		if (appliedSearch === keyword && page === 1) void loadList(getAdminToken());
+		else { setPage(1); setAppliedSearch(keyword); }
 	}
 
 	async function handleViewUserDetail(user) {
@@ -295,7 +299,7 @@ export default function AdminDashboardPage() {
 		try {
 			await updateAdminUser(user.id, { role: nextRole }, token);
 			Toast.show({ content: `角色已更新为 ${nextRole}` });
-			await reloadUsers(token);
+			await loadList(token);
 			if (selectedUserDetail && selectedUserDetail.id === user.id) {
 				const detail = await fetchAdminUserDetail(user.id, token);
 				setSelectedUserDetail(detail);
@@ -338,7 +342,7 @@ export default function AdminDashboardPage() {
 		try {
 			await deleteAdminUser(user.id, token);
 			Toast.show({ content: "游客账号已删除" });
-			await reloadUsers(token);
+			await loadList(token);
 			if (selectedUserDetail && selectedUserDetail.id === user.id) {
 				setUserDetailVisible(false);
 				setSelectedUserDetail(null);
@@ -542,69 +546,14 @@ export default function AdminDashboardPage() {
 		}
 	}
 
-	async function handleImportFromFile(e) {
-		const file = e.target.files?.[0];
-		if (!file) return;
-
-		const token = getAdminToken();
-		if (!token) return;
-
-		setImportingFile(true);
-		setImportResults(null);
-
-		try {
-			const result = await importLocationsFromFile(file, token);
-			if (result.ok) {
-				setImportResults(result);
-				Toast.show({
-					content: `已导入 ${result.total} 个景点`,
-				});
-				const token2 = getAdminToken();
-				if (token2) await loadDashboard(token2);
-			}
-		} catch (error) {
-			Toast.show({
-				content: error.response?.data?.detail || "导入失败，请检查文件格式",
-			});
-			setImportResults(null);
-		} finally {
-			setImportingFile(false);
-			e.target.value = "";
-		}
-	}
-
-	function handleClickFileInput() {
-		if (fileInputRef.current) {
-			fileInputRef.current.click();
-		}
-	}
-
-	const dbLocationById = new Map(
-		(Array.isArray(locations) ? locations : []).map((item) => [Number(item.id), item])
-	);
-	const dbLocationByName = new Map(
-		(Array.isArray(locations) ? locations : []).map((item) => [String(item.name || "").trim().toLowerCase(), item])
-	);
-
-	const displayLocations = Array.isArray(knowledgeBaseLocations) && knowledgeBaseLocations.length > 0
-		? knowledgeBaseLocations.map((kb) => {
-			const mappedById = dbLocationById.get(Number(kb.id));
-			const mappedByName = dbLocationByName.get(String(kb.name || "").trim().toLowerCase());
-			const dbLoc = mappedById || mappedByName || null;
-			return {
-				id: dbLoc?.id ?? null,
-				kb_id: kb.id ?? null,
-				slug: kb.slug || "",
-				name: kb.name || dbLoc?.name || "",
-				description: kb.description || dbLoc?.description || "",
-				audio_url: kb.audioUrl || kb.audio_url || dbLoc?.audio_url || "",
-				latitude: kb.latitude ?? dbLoc?.latitude ?? "",
-				longitude: kb.longitude ?? dbLoc?.longitude ?? "",
-				category: kb.category || dbLoc?.category || "culture",
-				qr_code_url: dbLoc?.qr_code_url || "",
-			};
-		})
-		: locations;
+	const byName = new Map(locations.map(item => [item.name.trim(), item]));
+	const linkedIds = new Set();
+	const catalog = knowledgeBaseLocations.map(kb => {
+		const stored = byName.get(kb.name.trim());
+		if (stored) linkedIds.add(stored.id);
+		return { ...kb, audio_url: kb.audioUrl || kb.audio_url || "", ...stored, id: stored?.id ?? null, kb_id: kb.id, slug: kb.slug };
+	});
+	const displayLocations = [...catalog, ...locations.filter(item => !linkedIds.has(item.id))];
 
 	const normalizedLocationKeyword = locationSearch.trim().toLowerCase();
 	const filteredLocations = (Array.isArray(displayLocations) ? displayLocations : []).filter((loc) => {
@@ -663,43 +612,32 @@ export default function AdminDashboardPage() {
 	};
 
 	return (
-		<ImmersivePage bgImage="/images/lugu-hero.png" className="admin-dashboard">
-			<div className="w-full max-w-4xl mx-auto pt-4 pb-20">
-				<div className="flex items-start justify-between mb-6 px-4">
-					<div className="text-white drop-shadow-md">
-						<div className="app-kicker mb-2">
-							Dashboard
-						</div>
-						<h1 className="app-display-title-sm text-[26px] m-0">管理中心</h1>
-						<p className="text-white/65 text-[13px] mt-2 tracking-[0.06em] drop-shadow mb-0">景点管理、游客统计、打卡数据...</p>
-					</div>
-					<ButtonComponent variant="glass" className="text-sm px-4 py-1.5 shrink-0 whitespace-nowrap" onClick={logout}>
-						退出
-					</ButtonComponent>
-				</div>
-				<div className="px-2 pb-10">
-
-			{!stats ? (
-				<CardComponent variant="glass" className="text-center p-8"><DotLoading color="primary" /></CardComponent>
-			) : (
-				<Tabs activeKey={activeTab} onChange={setActiveTab}>
+		<main className="lake-admin">
+			<div className="lake-workspace">
+				<header className="lake-admin-heading"><div className="lake-heading"><p>泸沽湖 · 导览运营</p><h1>管理中心</h1></div>
+					<button className="lake-text-link" onClick={logout} disabled={loggingOut}>退出登录 <LucideIcon name="LogOut" size={16} /></button>
+				</header>
+				<div>
+			{loadError && <div className="lake-notice" role="status">{loadError}<button className="lake-text-link" onClick={() => loadDashboard(getAdminToken())} disabled={loading}>重新加载</button></div>}
+			{loading && !stats ? <p className="lake-notice" role="status">正在加载运营数据…</p> : (
+				<Tabs activeKey={activeTab} onChange={key => { setPage(1); setListTotal(0); setActiveTab(key); }}>
 					<Tabs.Tab title="概览" key="overview">
-						<div className="admin-stat-grid">
-							<div className="admin-stat-tile">
-								<div className="admin-stat-label">游客数量</div>
-								<div className="admin-stat-value">{stats.users}</div>
+						<div className="lake-admin-stat-grid">
+							<div className="lake-admin-stat-tile">
+								<div className="lake-admin-stat-label">游客数量</div>
+								<div className="lake-admin-stat-value">{stats?.users ?? "—"}</div>
 							</div>
-							<div className="admin-stat-tile">
-								<div className="admin-stat-label">景点数量</div>
-								<div className="admin-stat-value">{stats.locations}</div>
+							<div className="lake-admin-stat-tile">
+								<div className="lake-admin-stat-label">景点数量</div>
+								<div className="lake-admin-stat-value">{stats?.locations ?? "—"}</div>
 							</div>
-							<div className="admin-stat-tile">
-								<div className="admin-stat-label">打卡数量</div>
-								<div className="admin-stat-value">{stats.footprints}</div>
+							<div className="lake-admin-stat-tile">
+								<div className="lake-admin-stat-label">打卡数量</div>
+								<div className="lake-admin-stat-value">{stats?.footprints ?? "—"}</div>
 							</div>
-							<div className="admin-stat-tile">
-								<div className="admin-stat-label">今日打卡</div>
-								<div className="admin-stat-value">{stats.today_footprints}</div>
+							<div className="lake-admin-stat-tile">
+								<div className="lake-admin-stat-label">今日打卡</div>
+								<div className="lake-admin-stat-value">{stats?.today_footprints ?? "—"}</div>
 							</div>
 						</div>
 
@@ -720,7 +658,7 @@ export default function AdminDashboardPage() {
 								<GlassInput
 									value={userSearch}
 									onChange={setUserSearch}
-									placeholder="按用户名搜索游客"
+									aria-label="按用户名搜索游客" placeholder="按用户名搜索游客" onKeyDown={event => { if (event.key === "Enter") handleSearchUsers(); }}
 									clearable
 								/>
 								<ButtonComponent size="sm" onClick={handleSearchUsers}>搜索</ButtonComponent>
@@ -733,36 +671,25 @@ export default function AdminDashboardPage() {
 										{ label: "管理员", value: "admin" },
 									]}
 									value={[userRoleFilter]}
-									onChange={(arr) => setUserRoleFilter((arr && arr[0]) || "")}
+									onChange={arr => { setPage(1); setUserRoleFilter(arr[0] || ""); }}
 								/>
 							</div>
-							<h3>游客列表 ({users.length})</h3>
-							{users.length === 0 ? (
+							<h3>游客列表 ({listTotal})</h3>
+							{listLoading ? <p role="status" className="lake-helper">正在加载列表…</p> : listError ? <p role="status">{listError} <button className="lake-text-link" onClick={() => loadList(getAdminToken())}>重试</button></p> : users.length === 0 ? (
 								<div className="text-center text-sm text-white/50 py-4">暂无游客</div>
 							) : (
 								<div className="space-y-3">
 									{users.map((user) => (
-										<List.Item
-											key={user.id}
-											title={
-												<div className="font-medium">{user.username}</div>
-											}
-											description={
-												<div className="text-xs text-white/60">
-													<div>打卡: {user.total_footprints} | 景点: {user.total_locations_visited}</div>
-													<div>近7天打卡: {user.checkins_last_7_days || 0} | 角色: {user.role}</div>
-													<div>注册: {new Date(user.created_at).toLocaleDateString()}</div>
-												</div>
-											}
-											extra={
-												<div className="flex gap-1">
-													<ButtonComponent size="sm" onClick={() => handleViewUserDetail(user)}>详情</ButtonComponent>
-													<ButtonComponent size="sm" onClick={() => handleResetUserPassword(user)}>重置密码</ButtonComponent>
-													<ButtonComponent size="sm" onClick={() => handleToggleUserRole(user)}>改角色</ButtonComponent>
-													<ButtonComponent size="sm" variant="danger" onClick={() => handleDeleteUser(user)}>删除</ButtonComponent>
-												</div>
-											}
-										/>
+										<article className="lake-admin-user" key={user.id}>
+											<div><h4>{user.username}</h4><p>{user.role === "admin" ? "管理员" : "游客"} · {user.total_footprints} 次打卡 · {user.total_locations_visited} 个景点</p>
+												<p>近 7 天打卡 {user.checkins_last_7_days || 0} 次 · 注册于 {new Date(user.created_at).toLocaleDateString("zh-CN")}</p></div>
+											<div className="lake-admin-user-actions">
+												<ButtonComponent size="sm" onClick={() => handleViewUserDetail(user)}>详情</ButtonComponent>
+												<ButtonComponent size="sm" variant="secondary" onClick={() => handleResetUserPassword(user)}>重置密码</ButtonComponent>
+												<ButtonComponent size="sm" variant="secondary" onClick={() => handleToggleUserRole(user)}>改角色</ButtonComponent>
+												<ButtonComponent size="sm" variant="danger" onClick={() => handleDeleteUser(user)}>删除</ButtonComponent>
+											</div>
+										</article>
 									))}
 								</div>
 							)}
@@ -770,72 +697,27 @@ export default function AdminDashboardPage() {
 					</Tabs.Tab>
 
 					<Tabs.Tab title="景点管理" key="locations">
-                        {/*
-						<CardComponent variant="glass" className="mb-3">
-							<h3 className="m-0 mb-3">💾 上传文件导入景点</h3>
-							<div className="space-y-2">
-								<div className="bg-orange-500/20 border border-orange-400 rounded-xl p-3 text-sm text-white mb-3">
-									<div className="font-semibold mb-1">📋 支持的文件格式：</div>
-									<div className="text-xs opacity-80">文本文件（.txt, .md）、PDF 文档（.pdf）、Word 文档（.docx）</div>
-									<div className="text-xs opacity-80 mt-1">AI 将自动分析文件内容，严格按 knowledge-base 规范生成景点信息</div>
-								</div>
 
-								<div className="relative">
-									<input
-										type="file"
-										ref={fileInputRef}
-										accept=".txt,.md,.pdf,.docx"
-										onChange={handleImportFromFile}
-										disabled={importingFile}
-										className="hidden"
-										id="file-input"
-									/>
-									<ButtonComponent
-										variant="primary"
-										className="w-full"
-										onClick={handleClickFileInput}
-										disabled={importingFile}
-									>
-										{importingFile ? "正在处理中..." : "📁 选择文件并上传"}
-									</ButtonComponent>
-								</div>
-
-								{importResults && (
-									<div className="bg-green-500/10 border border-green-400 rounded-xl p-3 text-sm">
-										<div className="font-semibold text-green-300 mb-2">✅ 导入成功</div>
-										<div className="space-y-1 text-xs">
-											{importResults.results?.map((res, idx) => (
-												<div key={idx} className={res.success ? "text-green-200" : "text-red-200"}>
-													{res.success ? "✓" : "✗"} {res.name} - {res.message}
-												</div>
-											))}
-										</div>
-									</div>
-								)}
-							</div>
-						</CardComponent>
-                        */}
 
 						<CardComponent variant="glass" className="mb-3">
-							<h3 className="m-0 mb-3">新增景点（选择 knowledge-base 中已有的）</h3>
+							<h3 className="m-0 mb-3">从知识库添加景点</h3>
 							<div className="space-y-2">
 								<div>
-									<div className="text-xs text-white/50 mb-1">从知识库选择景点</div>
-									<Selector
-										options={(knowledgeBaseLocations || []).map((item) => ({ label: item.name, value: item.slug }))}
-										value={selectedCreateKbSlug ? [selectedCreateKbSlug] : []}
-										onChange={(arr) => setSelectedCreateKbSlug(arr[0] || "")}
-									/>
+									<label className="lake-label" htmlFor="select-kb-spot">从知识库选择景点</label>
+									<select className="w-full" id="select-kb-spot" value={selectedCreateKbSlug} onChange={event => setSelectedCreateKbSlug(event.target.value)}>
+										<option value="">选择一个景点</option>
+										{knowledgeBaseLocations.map(item => <option key={item.slug} value={item.slug}>{item.name}</option>)}
+									</select>
 								</div>
 								<div className="rounded-xl bg-white/10 border border-white/20 p-3 text-sm">
 									<div className="font-semibold text-white">{selectedCreateKbLocation?.name || "未选择景点"}</div>
 									<div className="text-white/75 mt-1">类别：{selectedCreateKbLocation?.category || "-"}</div>
 									<div className="text-white/75">坐标：{selectedCreateKbLocation ? `${selectedCreateKbLocation.latitude}, ${selectedCreateKbLocation.longitude}` : "-"}</div>
-									<div className="text-white/75 line-clamp-3 mt-1">{selectedCreateKbLocation?.description || "请选择 knowledge-base 景点后可查看摘要"}</div>
+									<div className="text-white/75 line-clamp-3 mt-1">{selectedCreateKbLocation?.description || "选择景点后可查看简介"}</div>
 								</div>
 
 								<div className="rounded-xl bg-slate-50 p-2">
-									<div className="text-xs text-slate-600 mb-2">📍 坐标信息 & 地图链接</div>
+									<div className="text-xs text-slate-600 mb-2">坐标与地图</div>
 									{createKbMap.webMapUrl ? (
 										<div className="space-y-2">
 											<div className="text-xs text-slate-700">
@@ -850,25 +732,25 @@ export default function AdminDashboardPage() {
 												className="w-full"
 												onClick={() => window.open(createKbMap.webMapUrl, "_blank")}
 											>
-												🗺️ 在 OpenStreetMap 中打开（完整地图）
+												打开 OpenStreetMap 地图
 											</ButtonComponent>
 											<div className="text-xs text-slate-500">
-												💡 点击按钮打开完整交互地图，可查看周边&设施
+												在新窗口查看周边设施
 											</div>
 										</div>
 									) : (
-										<div className="text-xs text-slate-400">请选择 knowledge-base 景点后可预览</div>
+										<div className="text-xs text-slate-400">选择景点后可查看地图</div>
 									)}
 								</div>
 
-								<ButtonComponent variant="primary" className="w-full" onClick={handleCreateLocation}>按 knowledge-base 规范创建景点</ButtonComponent>
+								<ButtonComponent variant="primary" className="w-full" onClick={handleCreateLocation} disabled={!selectedCreateKbLocation}>添加或同步景点</ButtonComponent>
 							</div>
 						</CardComponent>
 
 						<CardComponent variant="glass" className="">
-							<div className="flex items-center justify-between mb-3">
+							<div className="flex flex-wrap gap-2 items-center justify-between mb-3">
 								<h3 className="m-0">景点列表</h3>
-								<div className="flex items-center gap-2">
+								<div className="flex flex-wrap items-center gap-2">
 									<ButtonComponent size="sm" onClick={handleAutoGenerateQrcodes}>自动生成全部二维码</ButtonComponent>
 									<ButtonComponent size="sm" onClick={handleDownloadZip}>批量下载二维码</ButtonComponent>
 								</div>
@@ -953,7 +835,7 @@ export default function AdminDashboardPage() {
 										<div className="font-medium">{loc.name}</div>
 										<div className="text-xs text-white/50">{loc.category} | {loc.latitude}, {loc.longitude}</div>
 										{!loc.id && (
-											<div className="text-xs text-amber-200 mt-1">仅存在于 knowledge-base，点击“自动生成全部二维码”后将自动入库。</div>
+											<div className="text-xs text-amber-200 mt-1">尚未入库，可通过上方知识库添加。</div>
 										)}
 										<div className="mt-2 flex flex-wrap gap-2">
 											<ButtonComponent size="sm" disabled={!loc.id} onClick={() => startEditLocation(loc)}>编辑</ButtonComponent>
@@ -971,8 +853,8 @@ export default function AdminDashboardPage() {
 
 					<Tabs.Tab title="打卡记录" key="footprints">
 						<CardComponent variant="glass" className="">
-							<h3>打卡记录 ({footprints.length})</h3>
-							{footprints.length === 0 ? (
+							<h3>打卡记录 ({listTotal})</h3>
+							{listLoading ? <p role="status" className="lake-helper">正在加载列表…</p> : listError ? <p role="status">{listError} <button className="lake-text-link" onClick={() => loadList(getAdminToken())}>重试</button></p> : footprints.length === 0 ? (
 								<div className="text-center text-sm text-white/50 py-4">暂无打卡记录</div>
 							) : (
 								<div className="space-y-3">
@@ -981,7 +863,7 @@ export default function AdminDashboardPage() {
 											<div className="font-bold text-white mb-1">游客 #{fp.user_id} → 景点 #{fp.location_id}</div>
 											<div className="text-xs text-white/60 space-y-0.5">
 												<div>{new Date(fp.check_in_time).toLocaleString()}</div>
-												<div>位置: ({fp.gps_lat.toFixed(4)}, {fp.gps_lon.toFixed(4)})</div>
+												<div>位置: ({Number(fp.gps_lat ?? 0).toFixed(4)}, {Number(fp.gps_lon ?? 0).toFixed(4)})</div>
 												{fp.mood_text && <div>心情: {fp.mood_text}</div>}
 												{fp.photo_url && <div>📸 有照片</div>}
 											</div>
@@ -994,11 +876,11 @@ export default function AdminDashboardPage() {
 
 					<Tabs.Tab title="二维码管理" key="qrcodes">
 						<CardComponent variant="glass" className="">
-							<div className="flex items-center justify-between mb-3">
-								<h3 className="m-0">二维码 ({qrcodes.length})</h3>
+							<div className="flex flex-wrap gap-2 items-center justify-between mb-3">
+								<h3 className="m-0">二维码 ({listTotal})</h3>
 								<ButtonComponent size="sm" onClick={handleRegenerateAllQrcodes}>一键重生成全部</ButtonComponent>
 							</div>
-							{qrcodes.length === 0 ? (
+							{listLoading ? <p role="status" className="lake-helper">正在加载列表…</p> : listError ? <p role="status">{listError} <button className="lake-text-link" onClick={() => loadList(getAdminToken())}>重试</button></p> : qrcodes.length === 0 ? (
 								<div className="text-center text-sm text-white/50 py-4">暂无二维码</div>
 							) : (
 								<div className="space-y-3">
@@ -1033,10 +915,15 @@ export default function AdminDashboardPage() {
 				</Tabs>
 			)}
 
+			{["users", "footprints", "qrcodes"].includes(activeTab) && listTotal > 20 && <nav className="lake-pagination" aria-label="列表分页">
+				<button disabled={page <= 1 || listLoading} onClick={() => setPage(page - 1)}>上一页</button>
+				<span>第 {page} / {Math.ceil(listTotal / 20)} 页</span>
+				<button disabled={page * 20 >= listTotal || listLoading} onClick={() => setPage(page + 1)}>下一页</button>
+			</nav>}
 			<Popup
 				visible={editVisible}
 				onMaskClick={cancelEditLocation}
-				bodyClassName="popup-glass"
+				bodyClassName="lake-admin-sheet"
 			>
 				<h3 className="m-0 mb-3">编辑景点</h3>
 				<div className="space-y-2">
@@ -1069,7 +956,7 @@ export default function AdminDashboardPage() {
 					/>
 
 					<div className="rounded-xl bg-slate-50 p-2">
-						<div className="text-xs text-slate-600 mb-2">📍 坐标信息 & 地图链接</div>
+						<div className="text-xs text-slate-600 mb-2">坐标与地图</div>
 						{editMap.webMapUrl ? (
 							<div className="space-y-2">
 								<div className="text-xs text-slate-700">
@@ -1084,10 +971,10 @@ export default function AdminDashboardPage() {
 									className="w-full"
 									onClick={() => window.open(editMap.webMapUrl, "_blank")}
 								>
-									🗺️ 在 OpenStreetMap 中打开（完整地图）
+									打开 OpenStreetMap 地图
 								</ButtonComponent>
 								<div className="text-xs text-slate-500">
-									💡 点击按钮打开完整交互地图，可查看周边&设施
+									在新窗口查看周边设施
 								</div>
 							</div>
 						) : (
@@ -1108,7 +995,7 @@ export default function AdminDashboardPage() {
 			<Popup
 				visible={userDetailVisible}
 				onMaskClick={() => setUserDetailVisible(false)}
-				bodyClassName="popup-glass"
+				bodyClassName="lake-admin-sheet"
 			>
 				<h3 className="m-0 mb-3">游客账号详情</h3>
 				{selectedUserDetail ? (
@@ -1125,7 +1012,7 @@ export default function AdminDashboardPage() {
 							<div className="text-xs text-white/70 mb-1">重置密码（可选填新密码，不填则自动生成）</div>
 							<div className="flex gap-2">
 								<GlassInput
-									value={newPasswordInput}
+									autoComplete="new-password" inputType="password" value={newPasswordInput}
 									onChange={setNewPasswordInput}
 									placeholder="输入新密码（可留空自动生成）"
 									clearable
@@ -1150,7 +1037,7 @@ export default function AdminDashboardPage() {
 										<div key={fp.id} className="rounded-lg border border-white/15 p-2">
 											<div>#{fp.id} 景点: {fp.location_name || `#${fp.location_id}`}</div>
 											<div>时间: {new Date(fp.check_in_time).toLocaleString()}</div>
-											<div>坐标: {Number(fp.gps_lat).toFixed(4)}, {Number(fp.gps_lon).toFixed(4)}</div>
+											<div>坐标: {Number(fp.gps_lat ?? 0).toFixed(4)}, {Number(fp.gps_lon ?? 0).toFixed(4)}</div>
 										</div>
 									))}
 								</div>
@@ -1165,6 +1052,6 @@ export default function AdminDashboardPage() {
 			</Popup>
 				</div>
 			</div>
-		</ImmersivePage>
+		</main>
 	);
 }
