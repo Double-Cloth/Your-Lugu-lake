@@ -367,89 +367,44 @@ async function fileToDataUrl(file) {
   });
 }
 
+const MAX_PHOTO_BYTES = 12 * 1024 * 1024;
+
 async function compressImageFile(file, maxSize = 1600, quality = 0.82, targetBytes = 1.2 * 1024 * 1024) {
-  if (!(file instanceof File) || !String(file.type || "").startsWith("image/")) {
-    return file;
-  }
+  const extension = file.name.split(".").pop()?.toLowerCase() || "";
+  const heic = /image\/(heic|heif)/i.test(file.type) || /^(heic|heif)$/.test(extension);
+  const supported = !heic && (/^image\/(jpeg|png|webp|gif|bmp|avif)$/i.test(file.type) ||
+    (!file.type && /^(jpg|jpeg|png|webp|gif|bmp|avif)$/.test(extension)));
+  if (!file.size) throw new Error("这张照片是空文件，请重新选择。");
+  if (supported && file.size <= targetBytes) return file;
 
-  // HEIC/HEIF 在浏览器端兼容性较差，保持原文件上传。
-  if (/image\/(heic|heif)/i.test(file.type)) {
-    return file;
-  }
-
-  // 小图直接保留，避免无损图片被反复重编码。
-  if (file.size <= targetBytes) {
-    return file;
-  }
-
+  // 相册有时仅提供 HEIC 扩展名。补全类型，让支持该格式的浏览器尝试本地解码。
+  const type = !file.type && heic ? "image/" + extension : file.type;
+  const url = URL.createObjectURL(type !== file.type ? new Blob([file], { type }) : file);
   try {
-    const sourceUrl = await fileToDataUrl(file);
-    if (typeof sourceUrl !== "string") {
-      return file;
-    }
-
-    const img = await new Promise((resolve, reject) => {
-      const image = new Image();
-      image.onload = () => resolve(image);
-      image.onerror = reject;
-      image.src = sourceUrl;
-    });
-
-    const srcWidth = Number(img.width) || 0;
-    const srcHeight = Number(img.height) || 0;
-    if (srcWidth <= 0 || srcHeight <= 0) {
-      return file;
-    }
-
-    let scale = Math.min(1, maxSize / Math.max(srcWidth, srcHeight));
-    let jpegQuality = quality;
-    let bestBlob = null;
-
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const targetWidth = Math.max(1, Math.round(srcWidth * scale));
-      const targetHeight = Math.max(1, Math.round(srcHeight * scale));
-
-      const canvas = document.createElement("canvas");
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        break;
-      }
-
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-      const blob = await new Promise((resolve) => {
-        canvas.toBlob((value) => resolve(value), "image/jpeg", jpegQuality);
-      });
-
-      if (!(blob instanceof Blob) || blob.size <= 0) {
-        continue;
-      }
-
-      if (!bestBlob || blob.size < bestBlob.size) {
-        bestBlob = blob;
-      }
-
-      if (blob.size <= targetBytes) {
-        bestBlob = blob;
-        break;
-      }
-
-      // 先降质量，再缩尺寸，逐步逼近目标大小。
-      if (jpegQuality > 0.58) {
-        jpegQuality = Math.max(0.58, jpegQuality - 0.08);
-      } else {
-        scale *= 0.85;
-      }
-    }
-
-    if (!(bestBlob instanceof Blob) || bestBlob.size <= 0 || bestBlob.size >= file.size) {
-      return file;
-    }
-
-    return new File([bestBlob], file.name.replace(/\.[^.]+$/, ".jpg"), { type: "image/jpeg" });
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const factor = Math.min(1, maxSize / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * factor));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * factor));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error();
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!blob?.size || blob.size > MAX_PHOTO_BYTES) throw new Error();
+    if (supported && file.size <= MAX_PHOTO_BYTES && file.size <= blob.size) return file;
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "湖畔照片";
+    return new File([blob], baseName + ".jpg", { type: "image/jpeg", lastModified: file.lastModified });
   } catch {
+    if (heic) throw new Error("此浏览器无法读取 HEIC/HEIF，请从相册导出为 JPEG 后重新选择。");
+    if (!supported) throw new Error("此格式无法读取，请选择 JPEG、PNG、WebP、GIF、BMP 或 AVIF 照片。");
+    if (file.size > MAX_PHOTO_BYTES) throw new Error("单张上传照片不能超过 12 MiB，请缩小图片后重试。");
     return file;
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }
 
@@ -550,6 +505,8 @@ export default function CheckinPage() {
   const [gps, setGps] = useState(persistedTrackingState.gps);
   const [moodText, setMoodText] = useState("");
   const [files, setFiles] = useState([]);
+  const [pendingPhotos, setPendingPhotos] = useState(0);
+  const [photoError, setPhotoError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState("");
@@ -1413,7 +1370,7 @@ export default function CheckinPage() {
       return false;
     }
 
-    if (submitLock.current) return false;
+    if (submitLock.current || pendingPhotos) return false;
     submitLock.current = true;
     setSubmitting(true);
     try {
@@ -1464,7 +1421,7 @@ export default function CheckinPage() {
         return false;
       }
       if (error?.response?.status === 413) {
-        Toast.show({ content: "图片过大，请压缩后再上传" });
+        Toast.show({ content: "上传照片过大，单张须小于或等于 12 MiB。" });
         return false;
       }
       Toast.show({ content: error?.response?.data?.detail || "打卡失败，请稍后再试" });
@@ -1696,12 +1653,25 @@ export default function CheckinPage() {
             <textarea id="checkin-mood" rows={3} placeholder="此刻的湖畔，是什么模样？" value={moodText}
               onChange={event => setMoodText(event.target.value)} disabled={!isAuthenticated} />
             <div className="lake-label">随行照片 <small>最多 9 张</small></div>
-            <ImageUploader value={files} onChange={setFiles} disabled={!isAuthenticated} maxCount={9}
-              upload={async (file) => {
-                const normalizedFile = await compressImageFile(file);
-                return { url: await fileToDataUrl(normalizedFile), file: normalizedFile };
+            <ImageUploader value={files} onChange={setFiles} disableUpload={!isAuthenticated || submitting} showUpload={isAuthenticated}
+              deletable={isAuthenticated && !submitting} maxCount={9}
+              accept="image/*,.heic,.heif"
+              beforeUpload={async file => {
+                setPhotoError("");
+                setPendingPhotos(count => count + 1);
+                try { return await compressImageFile(file); }
+                catch (error) { setPhotoError(error.message || "照片处理失败，请重新选择。"); return null; }
+                finally { setPendingPhotos(count => count - 1); }
+              }}
+              upload={async file => {
+                setPendingPhotos(count => count + 1);
+                try { return { url: await fileToDataUrl(file), file }; }
+                catch (error) { setPhotoError("照片读取失败，请重新选择。"); throw error; }
+                finally { setPendingPhotos(count => count - 1); }
               }} />
-            <ButtonComponent className="lake-save-button" disabled={!isAuthenticated || !canSubmit} loading={submitting} onClick={() => void submitCheckin()}>保存打卡</ButtonComponent>
+            {pendingPhotos > 0 && <p role="status" className="lake-helper">正在准备照片…</p>}
+            {photoError && <p role="alert" className="lake-error">{photoError}</p>}
+            <ButtonComponent className="lake-save-button" disabled={!isAuthenticated || !canSubmit || pendingPhotos > 0} loading={submitting} onClick={() => void submitCheckin()}>保存打卡</ButtonComponent>
           </section>
         </div>
       </div>
