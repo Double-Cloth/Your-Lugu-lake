@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { Toast } from "antd-mobile";
-import html2canvas from "html2canvas";
+import "../traveler-tools.css";
 import { useNavigate } from "react-router-dom";
 
 import { buildAssetUrl, fetchLocations, fetchMyFootprints, getUserToken } from "../api";
-import { ImmersivePage, CardComponent, ButtonComponent, GlassInput } from "../components/SharedUI";
+import { ButtonComponent, GlassInput } from "../components/SharedUI";
 
 type FootprintItem = {
 	id: number;
@@ -55,7 +55,9 @@ function formatDateOnly(value: Date | null): string {
 
 export default function ScrollPage(): ReactElement {
 	const navigate = useNavigate();
-	const [loading, setLoading] = useState<boolean>(false);
+	const [loading, setLoading] = useState(Boolean(getUserToken()));
+	const [errorText, setErrorText] = useState("");
+	const [manualCopy, setManualCopy] = useState("");
 	const [exportingImage, setExportingImage] = useState<boolean>(false);
 	const [copyingSummary, setCopyingSummary] = useState<boolean>(false);
 	const [footprints, setFootprints] = useState<FootprintItem[]>([]);
@@ -64,19 +66,11 @@ export default function ScrollPage(): ReactElement {
 	const [activeLocationId, setActiveLocationId] = useState<string>("all");
 	const scrollRef = useRef<HTMLDivElement>(null);
 
-	function handleBack(): void {
-		if (window.history.length > 1) {
-			navigate(-1);
-			return;
-		}
-		navigate("/home", { replace: true });
-	}
-
 	const enriched = useMemo<EnrichedItem[]>(() => {
 		return footprints
 			.map((item) => ({
 				...item,
-				checkInTime: item.check_in_time ? new Date(item.check_in_time) : null,
+				checkInTime: item.check_in_time && Number.isFinite(Date.parse(item.check_in_time)) ? new Date(item.check_in_time) : null,
 				locationName: locationMap[item.location_id]?.name || `景点#${item.location_id}`,
 				photoList: Array.isArray(item.photo_urls)
 					? item.photo_urls
@@ -114,13 +108,13 @@ export default function ScrollPage(): ReactElement {
 	}, [enriched, locationMap]);
 
 	const summary = useMemo(() => {
-		const latest = enriched[0];
-		const earliest = enriched.length > 0 ? enriched[enriched.length - 1] : null;
-		const uniqueLocationCount = new Set(enriched.map((item) => item.locationName)).size;
-		const photoCount = enriched.reduce((total, item) => total + item.photoList.length, 0);
-		const topLocations = Array.from(new Set(enriched.map((item) => item.locationName))).slice(0, 4);
+		const latest = filtered[0];
+		const earliest = filtered.filter(item => item.checkInTime).at(-1);
+		const uniqueLocationCount = new Set(filtered.map((item) => item.locationName)).size;
+		const photoCount = filtered.reduce((total, item) => total + item.photoList.length, 0);
+		const topLocations = Array.from(new Set(filtered.map((item) => item.locationName))).slice(0, 4);
 		return {
-			total: enriched.length,
+			total: filtered.length,
 			uniqueLocationCount,
 			photoCount,
 			latestLabel: latest?.checkInTime ? formatDateTime(latest.checkInTime) : "暂无",
@@ -132,7 +126,7 @@ export default function ScrollPage(): ReactElement {
 					: "暂无",
 			topLocations,
 		};
-	}, [enriched]);
+	}, [filtered]);
 
 	useEffect(() => {
 		if (!getUserToken()) return;
@@ -141,10 +135,11 @@ export default function ScrollPage(): ReactElement {
 
 	async function loadScroll(): Promise<void> {
 		setLoading(true);
+		setErrorText("");
 		try {
 			const [myFootprints, locations] = await Promise.all([
 				fetchMyFootprints(getUserToken() || "cookie-session"),
-				fetchLocations(),
+				fetchLocations().catch(() => []),
 			]);
 
 			const map: Record<number, LocationItem> = {};
@@ -156,10 +151,10 @@ export default function ScrollPage(): ReactElement {
 			setFootprints(Array.isArray(myFootprints) ? (myFootprints as FootprintItem[]) : []);
 		} catch (error: any) {
 			if (error?.response?.status === 401) {
-				Toast.show({ content: "请先登录游客账号" });
+				setErrorText("登录已过期，请重新登录后查看旅行绘卷。");
 				return;
 			}
-			Toast.show({ content: "加载绘卷失败" });
+			setErrorText("旅途记录暂时无法加载，请稍后重试。");
 		} finally {
 			setLoading(false);
 		}
@@ -176,9 +171,14 @@ export default function ScrollPage(): ReactElement {
 
 		await new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
 
-		return html2canvas(scrollRef.current, {
-			scale: 2.25,
-			backgroundColor: "#f6ead8",
+		const { default: html2canvas } = await import("html2canvas");
+		const capture = scrollRef.current;
+		if (!capture) throw new Error("绘卷已关闭");
+		const scale = Math.min(2, 12000 / capture.scrollHeight, Math.sqrt(12000000 / (capture.scrollHeight * capture.scrollWidth)));
+		if (scale < 0.5) throw new Error("记录较长，请筛选景点后再导出");
+		return html2canvas(capture, {
+			scale,
+			backgroundColor: "#faf8f2",
 			useCORS: true,
 			logging: false,
 		});
@@ -198,15 +198,18 @@ export default function ScrollPage(): ReactElement {
 		try {
 			const canvas = await snapshotScroll();
 			const link = document.createElement("a");
-			link.href = canvas.toDataURL("image/png");
+			const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error("无法生成图片")), "image/png"));
+			const url = URL.createObjectURL(blob);
+			link.href = url;
 			link.download = `lugu-scroll-${Date.now()}.png`;
 			document.body.appendChild(link);
 			link.click();
 			link.remove();
+			window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 			Toast.show({ content: "绘卷图片已生成" });
 		} catch (error) {
 			console.error("导出绘卷图片失败", error);
-			Toast.show({ content: "导出失败，请稍后重试" });
+			Toast.show({ content: error instanceof Error && error.message.includes("筛选") ? error.message : "导出失败，请稍后重试" });
 		} finally {
 			setExportingImage(false);
 		}
@@ -238,227 +241,56 @@ export default function ScrollPage(): ReactElement {
 			await navigator.clipboard.writeText(content);
 			Toast.show({ content: "已复制分享文案" });
 		} catch {
-			Toast.show({ content: "复制失败，请手动复制" });
+			setManualCopy(content);
 		} finally {
 			setCopyingSummary(false);
 		}
 	}
 
 	return (
-		<ImmersivePage bgImage="/images/lugu-scenery.jpg" className="scroll-theme page-fade-in pb-6">
-			<div className="mb-3 flex justify-start">
-				<button type="button" className="scroll-back-btn" onClick={handleBack} aria-label="返回上一页">
-					<span className="scroll-back-btn-icon" aria-hidden="true">
-						<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round">
-							<path d="M15 18l-6-6 6-6" />
-						</svg>
-					</span>
-					<span className="scroll-back-btn-text">返回</span>
-				</button>
-			</div>
-
-			<div className="hero-shell scroll-hero mb-3">
-				<div className="hero-kicker">Travel Scroll</div>
-				<h1 className="page-title m-0">我的旅行绘卷</h1>
-				<p className="hero-copy">把真实打卡记录整理成一张更像旅行海报的长卷，方便保存、分享和回看。</p>
-				<div className="scroll-hero-stats mt-3">
-					<span>打卡 {summary.total}</span>
-					<span>景点 {summary.uniqueLocationCount}</span>
-					<span>照片 {summary.photoCount}</span>
-					<span>最近 {summary.latestLabel !== "暂无" ? summary.latestLabel.slice(5, 10) : "暂无"}</span>
-				</div>
-			</div>
-
-			<CardComponent variant="glass" className="scroll-card mb-3">
-				<div className="space-y-3">
-					<GlassInput
-						value={keyword}
-						onChange={setKeyword}
-						placeholder="按景点名或心情关键词筛选"
-						clearable
-					/>
-
-					<div className="scroll-chip-row">
-						<button
-							type="button"
-							className={`scroll-chip ${activeLocationId === "all" ? "is-active" : ""}`}
-							onClick={() => setActiveLocationId("all")}
-						>
-							全部景点
-						</button>
-						{locationOptions.map((item) => (
-							<button
-								key={item.id}
-								type="button"
-								className={`scroll-chip ${activeLocationId === item.id ? "is-active" : ""}`}
-								onClick={() => setActiveLocationId(item.id)}
-							>
-								{item.name}
-							</button>
-						))}
-					</div>
-
-					<div className="flex items-center justify-between text-xs text-[#7a5a3e]">
-						<span>当前筛选 {filtered.length} 条</span>
-						<span>覆盖 {locationOptions.length} 个景点</span>
-					</div>
-
-					<ButtonComponent variant="primary" loading={loading} onClick={loadScroll} className="w-full">
-						刷新绘卷数据
-					</ButtonComponent>
-				</div>
-			</CardComponent>
-
-			<div ref={scrollRef} className="scroll-capture">
-				<div className="scroll-capture-cover">
-					<div className="scroll-capture-badge">Travel Scroll</div>
-					<div className="scroll-capture-cover-top">
-						<div>
-							<h2 className="scroll-capture-title m-0">我的旅行绘卷</h2>
-							<p className="scroll-capture-lead m-0">把真实足迹整理成一张能保存、能分享、能回看的长卷。</p>
+		<div className="lake-workspace lake-journal">
+			<header className="lake-heading"><h1>我的旅行绘卷</h1><p>按时间翻阅湖畔手记，也可以把选中的足迹保存为一张长图。</p></header>
+			{!getUserToken() ? (
+				<section className="lake-journal-empty">
+					<img src="/knowledge-base/locations/lige-peninsula/images/1.jpeg" alt="里格半岛的湖岸" />
+					<div><h2>把旅程留在这里</h2><p>登录后，你在泸沽湖记录的足迹和照片将汇成旅行绘卷。</p><ButtonComponent onClick={() => navigate("/me")}>游客登录</ButtonComponent></div>
+				</section>
+			) : loading ? <p className="lake-notice" role="status">正在整理旅行记录…</p>
+			: errorText ? <div className="lake-notice" role="status"><span>{errorText}</span><button className="lake-text-link" onClick={() => errorText.includes("登录") ? navigate("/me") : void loadScroll()}>{errorText.includes("登录") ? "前往登录" : "重新加载"}</button></div>
+			: !enriched.length ? <section className="lake-journal-empty">
+				<img src="/knowledge-base/locations/nvshen-bay/images/1.jpeg" alt="女神湾的湖面" />
+				<div><h2>第一站，从湖边开始</h2><p>完成一次景点打卡，这里就会出现第一篇手记。</p><ButtonComponent onClick={() => navigate("/checkin")}>去打卡</ButtonComponent></div>
+			</section> : <>
+				<section className="lake-journal-filter" aria-label="筛选旅行记录">
+					<GlassInput inputType="search" aria-label="搜索旅行记录" value={keyword} onChange={setKeyword} placeholder="搜索景点或心情" clearable />
+					<select aria-label="选择景点" value={activeLocationId} onChange={event => setActiveLocationId(event.target.value)}>
+						<option value="all">全部景点</option>{locationOptions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+					</select>
+				</section>
+				{filtered.length > 0 ? <>
+					<div className="lake-capture" ref={scrollRef}>
+						<header><h2>泸沽湖旅行手记</h2><p>{summary.travelSpan}</p></header>
+						<div className="lake-metrics">
+							<div><strong>{summary.total}</strong><span>次打卡</span></div><div><strong>{summary.uniqueLocationCount}</strong><span>处景点</span></div>
+							<div><strong>{summary.photoCount}</strong><span>张照片</span></div>
 						</div>
-						<div className="scroll-capture-stamp">
-							<span className="text-[11px] uppercase tracking-[0.24em]">Total</span>
-							<strong>{filtered.length}</strong>
-						</div>
+						<ol className="lake-timeline">
+							{filtered.map(item => <li key={item.id}>
+								<time>{formatDateTime(item.checkInTime)}</time><h3>{item.locationName}</h3>{item.mood_text && <p>{item.mood_text}</p>}
+								{item.photoList.length > 0 && <div className="lake-photo-grid">
+									{item.photoList.map((url, n) => <img key={n} src={buildAssetUrl(url)} alt={item.locationName + "的第 " + (n + 1) + " 张照片"} />)}
+								</div>}
+							</li>)}
+						</ol>
 					</div>
-
-					<div className="scroll-capture-meta">
-						<span>最近更新 {summary.latestLabel}</span>
-						<span>足迹跨度 {summary.travelSpan}</span>
-						<span>打卡景点 {summary.uniqueLocationCount}</span>
+					<div className="lake-tool-actions">
+						<ButtonComponent loading={exportingImage} disabled={copyingSummary} onClick={exportImage}>下载绘卷图片</ButtonComponent>
+						<ButtonComponent variant="secondary" loading={copyingSummary} disabled={exportingImage} onClick={copySummary}>复制分享文案</ButtonComponent>
 					</div>
-
-					<div className="scroll-capture-highlight">
-						<div className="scroll-capture-highlight-label">最近一站</div>
-						<div className="scroll-capture-highlight-title">{summary.latestLocation}</div>
-						<div className="scroll-capture-highlight-copy">{summary.latestMood}</div>
-					</div>
-				</div>
-
-				<div className="scroll-capture-section">
-					<div className="scroll-section-head">
-						<h3 className="m-0">旅程速览</h3>
-						<span>由真实打卡自动生成</span>
-					</div>
-
-					<div className="scroll-metrics-grid">
-						<div className="scroll-metric-card">
-							<span className="scroll-metric-label">总打卡</span>
-							<strong>{summary.total}</strong>
-							<p>记录你在泸沽湖留下的全部瞬间。</p>
-						</div>
-						<div className="scroll-metric-card">
-							<span className="scroll-metric-label">探索景点</span>
-							<strong>{summary.uniqueLocationCount}</strong>
-							<p>覆盖的景点越多，绘卷越丰富。</p>
-						</div>
-						<div className="scroll-metric-card">
-							<span className="scroll-metric-label">随行影像</span>
-							<strong>{summary.photoCount}</strong>
-							<p>照片会让这一段旅程更有质感。</p>
-						</div>
-						<div className="scroll-metric-card">
-							<span className="scroll-metric-label">重点地点</span>
-							<strong>{summary.topLocations[0] || "暂无"}</strong>
-							<p>{summary.topLocations.slice(0, 3).join(" · ") || "继续去打卡，系统会自动补全。"}</p>
-						</div>
-					</div>
-				</div>
-
-				<div className="scroll-capture-section">
-					<div className="scroll-section-head">
-						<h3 className="m-0">足迹时间线</h3>
-						<span>{filtered.length} 条记录</span>
-					</div>
-
-					{filtered.length === 0 ? (
-						<div className="scroll-empty-state">
-							<div className="scroll-empty-state-title">暂无符合条件的记录</div>
-							<div className="scroll-empty-state-copy">可以切换筛选条件，或者先去“打卡”页面补充足迹。</div>
-						</div>
-					) : (
-						<div className="scroll-timeline-list">
-							{filtered.map((item, idx) => (
-								<article key={item.id} className="scroll-timeline-item">
-									<div className="scroll-timeline-marker">{String(idx + 1).padStart(2, "0")}</div>
-									<div className="scroll-timeline-content">
-										<div className="scroll-timeline-head">
-											<div>
-												<div className="scroll-timeline-time">{item.checkInTime ? formatDateTime(item.checkInTime) : "时间未知"}</div>
-												<div className="scroll-timeline-title">{item.locationName}</div>
-											</div>
-											<div className="scroll-timeline-badge">{item.photoList.length > 0 ? `${item.photoList.length} 图` : "无图"}</div>
-										</div>
-
-										<div className="scroll-timeline-copy">{item.mood_text || "无心情记录"}</div>
-
-										{item.photoList.length > 0 && (
-											<div className="scroll-photo-grid">
-												{item.photoList.slice(0, 6).map((url, photoIndex) => (
-													<img
-														key={`${item.id}-${photoIndex}`}
-														src={buildAssetUrl(url)}
-														alt={`${item.locationName} 打卡照片 ${photoIndex + 1}`}
-														className="scroll-photo-thumb"
-														loading="lazy"
-													/>
-												))}
-											</div>
-										)}
-									</div>
-								</article>
-							))}
-						</div>
-					)}
-				</div>
-
-				<div className="scroll-capture-footer">
-					<div>
-						<div className="scroll-footer-label">精选地点</div>
-						<div className="scroll-footer-tags">
-							{summary.topLocations.length > 0 ? (
-								summary.topLocations.map((name) => (
-									<span key={name} className="scroll-footer-tag">{name}</span>
-								))
-							) : (
-								<span className="scroll-footer-tag">等待下一段旅程</span>
-							)}
-						</div>
-					</div>
-					<div className="scroll-footer-note">由真实打卡自动生成，适合导出分享图。</div>
-				</div>
-			</div>
-
-			{filtered.length > 0 && (
-				<CardComponent variant="glass" className="scroll-card mb-4">
-					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-						<ButtonComponent
-							loading={exportingImage}
-							disabled={exportingImage || copyingSummary}
-							onClick={exportImage}
-							className="w-full"
-						>
-							生成绘卷图片
-						</ButtonComponent>
-						<ButtonComponent
-							variant="primary"
-							loading={copyingSummary}
-							disabled={exportingImage || copyingSummary}
-							onClick={copySummary}
-							className="w-full"
-						>
-							复制分享文案
-						</ButtonComponent>
-					</div>
-				</CardComponent>
-			)}
-
-			{!getUserToken() && (
-				<CardComponent variant="glass" className="scroll-card mb-2">
-					<ButtonComponent variant="primary" onClick={() => navigate("/me")} className="w-full">登录后生成你的绘卷</ButtonComponent>
-				</CardComponent>
-			)}
-		</ImmersivePage>
+					{manualCopy && <div className="lake-panel"><label htmlFor="share-summary">选中文字即可手动复制</label>
+						<textarea id="share-summary" readOnly value={manualCopy} onFocus={event => event.target.select()} rows={5} /></div>}
+				</> : <div className="lake-notice"><span>没有符合这些条件的旅行记录。</span><button className="lake-text-link" onClick={() => { setKeyword(""); setActiveLocationId("all"); }}>清空筛选</button></div>}
+			</>}
+		</div>
 	);
 }

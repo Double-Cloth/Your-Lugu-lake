@@ -1,5 +1,7 @@
 const USER_SESSION_MARKER_KEY = "lugu_user_session_active";
 
+const USER_SESSION_NAME_KEY = "lugu_user_session_name";
+
 let userSessionActive = false;
 let userNameMemory = "";
 let adminSessionActive = false;
@@ -16,29 +18,34 @@ function normalizeText(value) {
   return next;
 }
 
-function readStorageFlag(key) {
-  const win = getWindow();
-  if (!win?.localStorage) return false;
+function readStorageValue(key) {
   try {
-    return win.localStorage.getItem(key) === "1";
+    return getWindow()?.localStorage.getItem(key) || "";
   } catch {
-    return false;
+    return "";
   }
 }
 
-function writeStorageFlag(key, active) {
-  const win = getWindow();
-  if (!win?.localStorage) return;
+function writeStorageValue(key, value) {
   try {
-    if (active) {
-      win.localStorage.setItem(key, "1");
-      return;
-    }
-    win.localStorage.removeItem(key);
+    const storage = getWindow()?.localStorage;
+    if (value) storage?.setItem(key, value);
+    else storage?.removeItem(key);
   } catch {
-    // ignore storage exceptions
+    // 隐私模式或存储已满时，当前页面仍可使用内存中的会话。
   }
 }
+
+// Cookie 在同一浏览器的标签间共享，其他标签切换账号时同步草稿所有者。
+getWindow()?.addEventListener?.("storage", (event) => {
+  if (event.key !== null && event.key !== USER_SESSION_MARKER_KEY && event.key !== USER_SESSION_NAME_KEY) return;
+  const active = readStorageValue(USER_SESSION_MARKER_KEY) === "1";
+  const username = active ? normalizeText(readStorageValue(USER_SESSION_NAME_KEY)) : "";
+  if (active === userSessionActive && username === userNameMemory) return;
+  userSessionActive = active;
+  userNameMemory = username;
+  getWindow().dispatchEvent(new Event("lugu:user-session-changed"));
+});
 
 function decodeUriSafe(value) {
   try {
@@ -67,10 +74,6 @@ function readAdminNameFromPath() {
   return normalizeText(decodeUriSafe(match[1]));
 }
 
-function isUserSessionPath() {
-  return getPathname().startsWith("/me");
-}
-
 function isAdminSessionPath() {
   const pathname = getPathname();
   return pathname === "/admin" || /^\/admin\/[^/]+$/.test(pathname);
@@ -81,28 +84,23 @@ function sessionMarker(active) {
 }
 
 export function setUserSession(_token, username) {
+  clearAdminSession();
   userSessionActive = true;
-  writeStorageFlag(USER_SESSION_MARKER_KEY, true);
-  const normalizedUsername = normalizeText(username);
-  if (normalizedUsername) {
-    userNameMemory = normalizedUsername;
-    return;
-  }
-  const fromPath = readUsernameFromPath();
-  if (fromPath) {
-    userNameMemory = fromPath;
-  }
+  userNameMemory = normalizeText(username) || userNameMemory || readUsernameFromPath();
+  writeStorageValue(USER_SESSION_NAME_KEY, userNameMemory);
+  writeStorageValue(USER_SESSION_MARKER_KEY, "1");
 }
 
 export function clearUserSession() {
   userSessionActive = false;
   userNameMemory = "";
-  writeStorageFlag(USER_SESSION_MARKER_KEY, false);
+  writeStorageValue(USER_SESSION_MARKER_KEY, "");
+  writeStorageValue(USER_SESSION_NAME_KEY, "");
 }
 
 export function hasUserSession() {
   if (userSessionActive) return true;
-  const restored = readStorageFlag(USER_SESSION_MARKER_KEY);
+  const restored = readStorageValue(USER_SESSION_MARKER_KEY) === "1";
   userSessionActive = restored;
   return restored;
 }
@@ -112,11 +110,8 @@ export function getUserSessionToken() {
 }
 
 export function getUserSessionUsername() {
-  if (userNameMemory) return userNameMemory;
-  const fromPath = readUsernameFromPath();
-  if (fromPath) {
-    userNameMemory = fromPath;
-  }
+  if (!hasUserSession()) return "";
+  if (!userNameMemory) userNameMemory = normalizeText(readStorageValue(USER_SESSION_NAME_KEY));
   return userNameMemory;
 }
 
@@ -130,6 +125,7 @@ export function buildUserProfilePath() {
 }
 
 export function setAdminSession(_token, username) {
+  clearUserSession();
   adminSessionActive = true;
   const normalizedUsername = normalizeText(username);
   if (normalizedUsername) {

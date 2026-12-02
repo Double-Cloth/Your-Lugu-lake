@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import LucideIcon from "../components/LucideIcon";
 import { Dialog, Popup, Toast } from "antd-mobile";
-import { UserOutline, LockOutline } from "antd-mobile-icons";
-import { useNavigate, useParams } from "react-router-dom";
-import { ImmersivePage, CardComponent, ButtonComponent, GlassInput, SkeletonComponent, EmptyStateComponent } from "../components/SharedUI";
+import "../traveler-tools.css";
+import { useNavigate, useParams, useLocation } from "react-router-dom";
+import { CardComponent, ButtonComponent, GlassInput, SkeletonComponent, EmptyStateComponent } from "../components/SharedUI";
 import { DISPLAY_FONT, UI_FONT, canvasFont, loadBrandFonts } from "../typography";
 import {
   buildAssetUrl,
@@ -34,7 +34,7 @@ function toRecordList(footprints, locationMap) {
   return footprints.map((item) => ({
     id: item.id,
     title: locationMap[item.location_id]?.name || `景点 #${item.location_id}`,
-    time: new Date(item.check_in_time).toLocaleString(),
+    time: item.check_in_time && Number.isFinite(Date.parse(item.check_in_time)) ? new Date(item.check_in_time).toLocaleString("zh-CN") : "时间未知",
     checkInTime: item.check_in_time,
     mood: item.mood_text || "完成打卡",
     photoList: Array.isArray(item.photo_urls)
@@ -186,8 +186,9 @@ function drawTrackPreview(ctx, points, x, y, width, height) {
 
 export default function ProfilePage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { username: usernameFromPath } = useParams();
-  const posterBackgroundUrl = "/images/lugu-hero.png";
+  const posterBackgroundUrl = "/knowledge-base/locations/lige-peninsula/images/1.jpeg";
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -195,38 +196,37 @@ export default function ProfilePage() {
   const [loggedIn, setLoggedIn] = useState(hasUserSession());
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(false);
-  
+
   const [editMode, setEditMode] = useState(false);
   const [editName, setEditName] = useState("");
   const [editPassword, setEditPassword] = useState("");
-  
+
   const [records, setRecords] = useState([]);
   const [recordLoading, setRecordLoading] = useState(false);
   const [savedRoutes, setSavedRoutes] = useState([]);
   const [savedRoutesLoading, setSavedRoutesLoading] = useState(false);
   const [deletingRouteId, setDeletingRouteId] = useState(null);
   const [quickRefreshing, setQuickRefreshing] = useState(false);
-  
+
+  const [recordsError, setRecordsError] = useState("");
   const [posterVisible, setPosterVisible] = useState(false);
   const [posterTrackPoints, setPosterTrackPoints] = useState([]);
+  const sessionVersion = useRef(0);
   const canvasRef = useRef(null);
   const accountSectionRef = useRef(null);
   const recordsSectionRef = useRef(null);
   const routesSectionRef = useRef(null);
 
   const displayName = useMemo(() => {
-    return profile?.username || "游客";
+    return profile?.username || getUserSessionUsername() || "游客";
   }, [profile]);
 
   useEffect(() => {
     if (!loggedIn) return;
-    void loadProfile();
-    void loadRecords();
-  }, [loggedIn]);
-
-  useEffect(() => {
     void restoreSessionFromCookie();
-  }, []);
+    void loadRecords();
+    return () => { sessionVersion.current += 1; };
+  }, [loggedIn]);
 
   useEffect(() => {
     setEditName(displayName);
@@ -239,11 +239,12 @@ export default function ProfilePage() {
 
   useEffect(() => {
     if (loggedIn) {
+      if (location.state?.resumeGuide === true) return;
       const sessionUser = getUserSessionUsername();
       if (!sessionUser) return;
 
       const normalizedPathUser = typeof usernameFromPath === "string"
-        ? decodeURIComponent(usernameFromPath).trim()
+        ? usernameFromPath.trim()
         : "";
       if (normalizedPathUser === sessionUser) return;
 
@@ -252,14 +253,15 @@ export default function ProfilePage() {
     }
 
     if (typeof usernameFromPath === "string") {
-      const normalizedPathUser = decodeURIComponent(usernameFromPath).trim();
+      const normalizedPathUser = usernameFromPath.trim();
       if (normalizedPathUser) {
         setUsername((prev) => (prev ? prev : normalizedPathUser));
       }
     }
-  }, [loggedIn, navigate, usernameFromPath]);
+  }, [loggedIn, location.state?.resumeGuide, navigate, usernameFromPath]);
 
   async function restoreSessionFromCookie() {
+    const version = sessionVersion.current;
     if (!hasUserSession()) {
       setLoggedIn(false);
       return;
@@ -292,6 +294,7 @@ export default function ProfilePage() {
         }
       }
 
+      if (version !== sessionVersion.current) return;
       if (lastError) {
         throw lastError;
       }
@@ -316,8 +319,19 @@ export default function ProfilePage() {
     }
   }
 
+  function finishVisitorLogin(owner) {
+    if (location.state?.resumeGuide === true) {
+      navigate("/guide", { replace: true, state: {
+        resumeGuide: true, resumeGuideOwner: owner, resumeGuestDraft: location.state.resumeGuestDraft === true,
+      } });
+    } else {
+      navigate(buildUserProfilePath(), { replace: true });
+    }
+  }
+
   async function handleRegister() {
-    if (!username || !password) {
+    if (loading) return;
+    if (!username.trim() || !password) {
       Toast.show({ content: "请输入账号与密码" });
       return;
     }
@@ -327,15 +341,14 @@ export default function ProfilePage() {
     }
     setLoading(true);
     try {
-      const data = await registerUser({ username, password });
+      const data = await registerUser({ username: username.trim(), password });
       setUserSession("", data?.username || username);
-      setLoggedIn(true);
+      if (!location.state?.resumeGuide) setLoggedIn(true);
       setPassword("");
       setConfirmPassword("");
-      navigate(buildUserProfilePath(), { replace: true });
+      finishVisitorLogin(data?.username || username.trim());
       Toast.show({ content: "注册并登录成功" });
     } catch (error) {
-      console.error("Register error:", error);
       const errorMsg = typeof error?.message === "string"
         ? error.message
         : (error?.response?.data?.detail || "注册失败，请重试");
@@ -346,23 +359,24 @@ export default function ProfilePage() {
   }
 
   async function handleLogin() {
-    if (!username || !password) {
+    if (loading) return;
+    if (!username.trim() || !password) {
       Toast.show({ content: "请输入账号与密码" });
       return;
     }
     setLoading(true);
     try {
-      const data = await loginUser({ username, password });
-      // Auto-detect role and route accordingly
+      const data = await loginUser({ username: username.trim(), password });
+      // 管理员使用独立的管理页面。
       if (data.role === "admin") {
         setAdminSession("", data?.username || username);
         navigate(buildAdminDashboardPath(), { replace: true });
         Toast.show({ content: "登录成功" });
       } else if (data.role === "user") {
         setUserSession("", data?.username || username);
-        setLoggedIn(true);
+        if (!location.state?.resumeGuide) setLoggedIn(true);
         setPassword("");
-        navigate(buildUserProfilePath(), { replace: true });
+        finishVisitorLogin(data?.username || username.trim());
         Toast.show({ content: "登录成功" });
       } else {
         Toast.show({ content: "账号角色不明确，登录失败" });
@@ -384,8 +398,20 @@ export default function ProfilePage() {
   }
 
 
-  function handleLogout() {
-    void logoutSession().catch(() => null);
+  async function handleLogout() {
+    if (loading) return;
+    setLoading(true);
+    try {
+      await logoutSession();
+    } catch (error) {
+      if (!isUnauthorizedError(error)) {
+        Toast.show({ content: "退出失败，请检查网络后重试" });
+        return;
+      }
+    } finally {
+      setLoading(false);
+    }
+    sessionVersion.current += 1;
     clearUserSession();
     setLoggedIn(false);
     setProfile(null);
@@ -397,34 +423,8 @@ export default function ProfilePage() {
     Toast.show({ content: "已退出游客登录" });
   }
 
-  async function loadProfile() {
-    const token = getUserToken();
-    if (!token) return;
-    try {
-      const data = await fetchCurrentUser(token);
-      if (!data) {
-        clearUserSession();
-        setLoggedIn(false);
-        setProfile(null);
-        return;
-      }
-      setProfile(data);
-
-      if (typeof data?.username === "string" && data.username.trim()) {
-        setUserSession(token, data.username);
-      }
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        clearUserSession();
-        setLoggedIn(false);
-        setProfile(null);
-        return;
-      }
-      Toast.show({ content: "网络波动，资料将在恢复后自动刷新" });
-    }
-  }
-
   async function loadRecords() {
+    const version = sessionVersion.current;
     const token = getUserToken();
     if (!token) {
       setRecords([]);
@@ -435,29 +435,27 @@ export default function ProfilePage() {
     setRecordLoading(true);
     setSavedRoutesLoading(true);
     try {
-      const [footprints, locations, routes, trackingState] = await Promise.all([
-        fetchMyFootprints(token),
-        fetchLocations(),
-        fetchMyRoutes(token),
-        fetchTrackingState().catch(() => null),
+      const [footprints, locations, routes, trackingState] = await Promise.allSettled([
+        fetchMyFootprints(token), fetchLocations(), fetchMyRoutes(token), fetchTrackingState(),
       ]);
+      if (!hasUserSession() || version !== sessionVersion.current) return false;
       const locationMap = {};
-      locations.forEach((item) => {
-        locationMap[item.id] = item;
-      });
-
-      const list = Array.isArray(footprints) ? toRecordList(footprints, locationMap) : [];
-      setRecords(list);
-      setSavedRoutes(Array.isArray(routes) ? routes : []);
-      setPosterTrackPoints(normalizePosterTrackPoints(trackingState?.track_points));
-    } catch {
-      setRecords([]);
-      setSavedRoutes([]);
-      setPosterTrackPoints([]);
-      Toast.show({ content: "加载游览数据失败" });
+      if (locations.status === "fulfilled" && Array.isArray(locations.value)) {
+        locations.value.forEach((item) => { locationMap[item.id] = item; });
+      }
+      if (footprints.status === "fulfilled") {
+        setRecords(toRecordList(Array.isArray(footprints.value) ? footprints.value : [], locationMap));
+      }
+      if (routes.status === "fulfilled") setSavedRoutes(Array.isArray(routes.value) ? routes.value : []);
+      if (trackingState.status === "fulfilled") setPosterTrackPoints(normalizePosterTrackPoints(trackingState.value?.track_points));
+      const complete = [footprints, locations, routes, trackingState].every((request) => request.status === "fulfilled");
+      setRecordsError(complete ? "" : "部分旅行记录未能加载，请刷新重试。");
+      return complete;
     } finally {
-      setRecordLoading(false);
-      setSavedRoutesLoading(false);
+      if (version === sessionVersion.current) {
+        setRecordLoading(false);
+        setSavedRoutesLoading(false);
+      }
     }
   }
 
@@ -468,8 +466,7 @@ export default function ProfilePage() {
 
     setQuickRefreshing(true);
     try {
-      await loadRecords();
-      Toast.show({ content: "已刷新最新数据" });
+      if (await loadRecords()) Toast.show({ content: "旅行记录已刷新" });
     } finally {
       setQuickRefreshing(false);
     }
@@ -477,8 +474,8 @@ export default function ProfilePage() {
 
   async function saveProfile() {
     const nextName = editName.trim();
-    if (!nextName) {
-      Toast.show({ content: "用户名不能为空" });
+    if (nextName.length < 3 || nextName.length > 64) {
+      Toast.show({ content: "用户名需为 3 至 64 个字符" });
       return;
     }
     if (editPassword && editPassword.length < 6) {
@@ -652,7 +649,7 @@ export default function ProfilePage() {
 
     ctx.fillStyle = "#ffc98f";
     ctx.font = canvasFont({ weight: 400, size: 20, family: DISPLAY_FONT });
-    ctx.fillText(`Generated ${new Date().toLocaleDateString("zh-CN")}`, 56, canvas.height - 56);
+    ctx.fillText(`生成于 ${new Date().toLocaleDateString("zh-CN")}`, 56, canvas.height - 56);
   }
 
   async function savePoster() {
@@ -683,202 +680,65 @@ export default function ProfilePage() {
     sectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  const registering = authMode === "register";
   const renderUnauth = () => (
-    <div className="relative z-10 w-full max-w-sm mx-auto animate-[fadeIn_0.5s_ease-out] flex flex-col mt-4 md:mt-[8vh] mb-auto py-8">
-      <div className="text-center mb-8 mt-4">
-        <h1 className="app-display-title text-[34px] mb-3 drop-shadow-lg">
-          泸沽湖
-        </h1>
-        <p className="text-white/70 text-[13px] tracking-[0.18em]">
-          {authMode === "login" ? "登录开启专属旅程" : "注册记录湖畔时光"}
-        </p>
-      </div>
-
-      <div className="profile-auth-card backdrop-blur-xl border rounded-[28px] p-6 shadow-2xl relative overflow-hidden shrink-0">
-        <div className="absolute -bottom-20 -left-20 w-40 h-40 bg-orange-500/20 rounded-full blur-3xl pointer-events-none"></div>
-
-        <div className="flex relative mb-8 bg-black/40 rounded-2xl p-1 backdrop-blur-md">
-          <div
-            className={`absolute top-1 bottom-1 w-[calc(50%-4px)] bg-white/20 rounded-xl transition-all duration-300 shadow-sm ${
-              authMode === "login" ? "left-1" : "left-[calc(50%+2px)]"
-            }`}
-          />
-          <button
-            className={`flex-1 py-2 text-sm font-semibold transition-colors relative z-10 ${
-              authMode === "login" ? "text-white" : "text-white/60 hover:text-white/80"
-            }`}
-            onClick={() => setAuthMode("login")}
-          >
-            登录
-          </button>
-          <button
-            className={`flex-1 py-2 text-sm font-semibold transition-colors relative z-10 ${
-              authMode === "register" ? "text-white" : "text-white/60 hover:text-white/80"
-            }`}
-            onClick={() => setAuthMode("register")}
-          >
-            注册
-          </button>
+    <section className="lake-auth">
+      <figure className="lake-auth-image">
+        <img src="/knowledge-base/locations/lige-peninsula/images/1.jpeg" alt="泸沽湖里格半岛的水岸与山峦" />
+        <figcaption><LucideIcon name="MapPin" size={15} /> 里格半岛 · 泸沽湖</figcaption>
+      </figure>
+      <div className="lake-auth-content">
+        <h1>我的旅行手记</h1>
+        <p>登录后，湖边的足迹、照片和收藏的路线都在这里。</p>
+        <div className="lake-auth-modes" aria-label="账号操作">
+          {[["login", "登录"], ["register", "注册"]].map(([mode, label]) => (
+            <button type="button" key={mode} aria-pressed={authMode === mode} disabled={loading}
+              onClick={() => { setAuthMode(mode); setPassword(""); setConfirmPassword(""); }}>{label}</button>
+          ))}
         </div>
-
-        <div className="relative z-10 flex flex-col min-h-[190px]">
-          <div className="flex flex-col gap-4">
-            <GlassInput
-              icon={<UserOutline />}
-              value={username}
-              onChange={setUsername}
-              placeholder="用户名"
-              clearable
-            />
-
-            <GlassInput
-              icon={<LockOutline />}
-              value={password}
-              onChange={setPassword}
-              placeholder="密码"
-              inputType="password"
-              clearable
-            />
-
-            <div className={`overflow-hidden transition-all duration-300 ease-in-out ${authMode === "register" ? "max-h-20 opacity-100 mt-0" : "max-h-0 opacity-0 -mt-4"}`}>
-              <GlassInput
-                icon={<LockOutline />}
-                value={confirmPassword}
-                onChange={setConfirmPassword}
-                placeholder="确认密码"
-                inputType="password"
-                clearable
-              />
-            </div>
-          </div>
-
-          <div className="mt-6">
-            <ButtonComponent
-              variant="primary"
-              size="lg"
-              className="w-full mt-auto mb-2 rounded-xl border border-white/10"
-              onClick={authMode === "login" ? handleLogin : handleRegister}
-              loading={loading}
-            >
-              {authMode === "login" ? "登 录" : "注 册"}
-            </ButtonComponent>
-          </div>
-        </div>
+        <form onSubmit={(event) => { event.preventDefault(); void (registering ? handleRegister() : handleLogin()); }} className="lake-form">
+          <label htmlFor="traveler-username">用户名{registering && <small>3 至 64 个字符</small>}</label>
+          <GlassInput id="traveler-username" name="username" value={username} onChange={setUsername}
+            autoComplete="username" autoCapitalize="none" spellCheck={false} required minLength={registering ? 3 : undefined}
+            maxLength={registering ? 64 : undefined} placeholder="输入用户名" />
+          <label htmlFor="traveler-password">密码{registering && <small>至少 6 个字符</small>}</label>
+          <GlassInput id="traveler-password" name="password" inputType="password" required minLength={registering ? 6 : undefined}
+            value={password} onChange={setPassword} autoComplete={registering ? "new-password" : "current-password"} placeholder="输入密码" />
+          {registering && <>
+            <label htmlFor="traveler-confirm">确认密码</label>
+            <GlassInput id="traveler-confirm" name="confirmation" value={confirmPassword} onChange={setConfirmPassword}
+              inputType="password" required autoComplete="new-password" placeholder="再次输入密码" />
+          </>}
+          <button className="lake-submit" type="submit" disabled={loading}>
+            {loading ? "正在提交…" : registering ? "创建账号" : "登录"}<LucideIcon name="ArrowRight" size={16} />
+          </button>
+        </form>
       </div>
-    </div>
+    </section>
   );
 
   const renderAuth = () => (
-    <div className="animate-[fadeIn_0.4s_ease-out] mx-auto w-full pt-4 pb-4">
-      <CardComponent variant="immersive" className="relative overflow-hidden mb-6 border-white/20 p-6 flex-shrink-0">
-        <div className="absolute -right-8 -top-8 w-32 h-32 bg-amber-400/20 blur-3xl rounded-full"></div>
-        <div className="flex items-center gap-5 relative z-10">
-          <div className="w-16 h-16 rounded-full bg-gradient-to-br from-amber-400 to-orange-600 p-[2px] shadow-lg flex-shrink-0">
-            <div className="w-full h-full bg-[#2a1408] rounded-full flex items-center justify-center text-white text-2xl font-bold">
-              {displayName.charAt(0).toUpperCase()}
-            </div>
-          </div>
-          <div className="flex-1 min-w-0">
-            <h2 className="text-xl font-bold text-white truncate drop-shadow-md">{displayName}</h2>
-            <p className="text-white/60 text-sm mt-0.5 truncate">你的泸沽湖行程正在记录</p>
-            <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/10 text-xs text-amber-300 font-medium tracking-wide">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
-              {profile?.role === "admin" ? "管理员" : "已登录"}
-            </div>
-          </div>
-        </div>
-      </CardComponent>
-
-      <div className="grid grid-cols-3 gap-3 mb-6">
-        <CardComponent variant="immersive" className="mb-0 flex flex-col items-center justify-center py-5">
-          <div className="profile-stat-value mb-1 text-transparent bg-clip-text bg-gradient-to-br from-white to-white/60">
-            {records.length}
-          </div>
-          <div className="profile-stat-label">打卡次数</div>
-        </CardComponent>
-        <CardComponent variant="immersive" className="mb-0 flex flex-col items-center justify-center py-5">
-          <div className="profile-stat-value mb-1 text-transparent bg-clip-text bg-gradient-to-br from-white to-white/60">
-            {new Set(records.map(r => r.title)).size}
-          </div>
-          <div className="profile-stat-label">探索景点</div>
-        </CardComponent>
-        <CardComponent variant="immersive" className="mb-0 flex flex-col items-center justify-center py-5">
-          <div className="profile-stat-value mb-1 text-transparent bg-clip-text bg-gradient-to-br from-white to-white/60">
-            {savedRoutes.length}
-          </div>
-          <div className="profile-stat-label">我的路线</div>
-        </CardComponent>
+    <div className="lake-profile">
+      <header className="lake-heading">
+        <p>我的旅行手记</p><h1>{displayName}</h1>
+      </header>
+      <div className="lake-metrics">
+        <div><strong>{records.length}</strong><span>次打卡</span></div>
+        <div><strong>{new Set(records.map((item) => item.title)).size}</strong><span>处景点</span></div>
+        <div><strong>{savedRoutes.length}</strong><span>条路线</span></div>
       </div>
-
-      <div className="profile-function-groups mb-6">
-        <div className="profile-function-section">
-          <h3 className="profile-function-title">
-            <span className="profile-function-dot bg-amber-300"></span>
-            行程助手
-          </h3>
-          <div className="profile-function-grid profile-function-grid-main">
-            <button
-              onClick={() => navigate(withUserSessionPath("/checkin"))}
-              className="profile-function-item"
-            >
-              <div className="profile-function-icon-wrap">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" className="text-amber-300" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>
-              </div>
-              <span className="profile-function-text">打卡签到</span>
-            </button>
-            <button
-              onClick={() => navigate(withUserSessionPath("/scroll"))}
-              className="profile-function-item"
-            >
-              <div className="profile-function-icon-wrap">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" className="text-orange-400" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
-              </div>
-              <span className="profile-function-text">旅行绘卷</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="profile-function-section">
-          <h3 className="profile-function-title">
-            <span className="profile-function-dot bg-violet-300"></span>
-            工具与同步
-          </h3>
-          <div className="profile-function-grid profile-function-grid-tool">
-            <button onClick={openPoster} className="profile-function-item">
-              <div className="profile-function-icon-wrap">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" className="text-violet-300" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
-              </div>
-              <span className="profile-function-text">生成海报</span>
-            </button>
-            <button
-              onClick={() => void handleQuickRefresh()}
-              disabled={quickRefreshing || recordLoading || savedRoutesLoading}
-              className="profile-function-item disabled:opacity-60"
-            >
-              <div className="profile-function-icon-wrap">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" className={`text-emerald-300 ${quickRefreshing || recordLoading || savedRoutesLoading ? "animate-spin" : ""}`} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
-              </div>
-              <span className="profile-function-text">{quickRefreshing || recordLoading || savedRoutesLoading ? "刷新中" : "刷新数据"}</span>
-            </button>
-          </div>
-        </div>
+      {recordsError && <p role="status" className="lake-notice">{recordsError}</p>}
+      <div className="lake-tools">
+        <button onClick={() => navigate(withUserSessionPath("/checkin"))}><LucideIcon name="MapPin" />地图打卡</button>
+        <button onClick={() => navigate(withUserSessionPath("/scroll"))}><LucideIcon name="BookOpen" />旅行绘卷</button>
+        <button onClick={openPoster}><LucideIcon name="Image" />生成海报</button>
+        <button onClick={handleQuickRefresh} disabled={quickRefreshing || recordLoading || savedRoutesLoading}><LucideIcon name="RefreshCw" />刷新数据</button>
       </div>
-
-      <div className="profile-category-nav mb-6">
-        <button className="profile-category-item" onClick={() => scrollToSection(accountSectionRef)}>
-          <span className="profile-category-name">账号与安全</span>
-          <span className="profile-category-desc">修改资料与密码</span>
-        </button>
-        <button className="profile-category-item" onClick={() => scrollToSection(recordsSectionRef)}>
-          <span className="profile-category-name">足迹记录</span>
-          <span className="profile-category-desc">查看打卡时间线</span>
-        </button>
-        <button className="profile-category-item" onClick={() => scrollToSection(routesSectionRef)}>
-          <span className="profile-category-name">路线管理</span>
-          <span className="profile-category-desc">继续优化或删除路线</span>
-        </button>
-      </div>
-
+      <nav className="lake-section-nav" aria-label="个人中心目录">
+        <button onClick={() => scrollToSection(accountSectionRef)}>账号设置</button>
+        <button onClick={() => scrollToSection(recordsSectionRef)}>游览记录</button>
+        <button onClick={() => scrollToSection(routesSectionRef)}>我的路线</button>
+      </nav>
       <div className="mb-6" ref={accountSectionRef}>
         <h3 className="text-sm font-bold text-white/90 mb-3 px-1 flex items-center">
           <span className="w-1 h-3.5 bg-amber-400 rounded-full mr-2"></span>
@@ -886,19 +746,19 @@ export default function ProfilePage() {
         </h3>
         <CardComponent variant="immersive" className="p-4 space-y-4 shrink-0">
           <div>
-            <label className="app-field-label block text-xs text-white/50 mb-1.5 ml-1">用户名</label>
-            <GlassInput 
-              value={editName} 
-              onChange={setEditName} 
-              disabled={!editMode} 
-              placeholder="用户名" 
+            <label htmlFor="profile-edit-name" className="app-field-label block mb-1">用户名</label>
+            <GlassInput
+              id="profile-edit-name" autoComplete="username" value={editName}
+              onChange={setEditName}
+              disabled={!editMode}
+              placeholder="用户名"
               className={!editMode ? "opacity-70" : ""}
             />
           </div>
           <div>
-            <label className="app-field-label block text-xs text-white/50 mb-1.5 ml-1">登录密码</label>
+            <label htmlFor="profile-edit-password" className="app-field-label block mb-1">登录密码</label>
             <GlassInput
-              value={editPassword}
+              id="profile-edit-password" autoComplete="new-password" value={editPassword}
               onChange={setEditPassword}
               disabled={!editMode}
               inputType="password"
@@ -907,9 +767,9 @@ export default function ProfilePage() {
             />
           </div>
           <div className="flex gap-3 pt-2">
-            <ButtonComponent 
-              variant="secondary" 
-              className="flex-1" 
+            <ButtonComponent
+              variant="secondary"
+              className="flex-1"
               onClick={() => {
                 if (editMode) {
                   setEditName(displayName);
@@ -921,9 +781,9 @@ export default function ProfilePage() {
               {editMode ? "取消" : "修改资料"}
             </ButtonComponent>
             {editMode && (
-              <ButtonComponent 
-                variant="primary" 
-                className="flex-1" 
+              <ButtonComponent
+                variant="primary"
+                className="flex-1"
                 onClick={() => void saveProfile()}
               >
                 保存
@@ -953,10 +813,10 @@ export default function ProfilePage() {
               ))}
             </div>
           ) : (
-            <EmptyStateComponent 
-              icon={<LucideIcon name="Map" size={48} className="text-white/40 mb-3 mx-auto" strokeWidth={1.5} />} 
-              title="暂无足迹" 
-              description="去景点打卡，记录你的专属旅程吧" 
+            <EmptyStateComponent
+              icon={<LucideIcon name="Map" size={48} className="text-white/40 mb-3 mx-auto" strokeWidth={1.5} />}
+              title="暂无足迹"
+              description="去景点打卡，记录你的专属旅程吧"
               className="border-none shadow-none bg-transparent mb-0 p-4"
             />
           )}
@@ -1027,6 +887,7 @@ export default function ProfilePage() {
                         state: {
                           openPanel: "culture",
                           cultureSeed: {
+                            owner: profile?.username || getUserSessionUsername(),
                             route_id: item.id,
                             created_at: item.created_at,
                             route,
@@ -1070,29 +931,29 @@ export default function ProfilePage() {
       </div>
 
       <div className="mb-10 mt-8 shrink-0">
-        <ButtonComponent 
-          variant="danger" 
-          size="lg" 
-          className="w-full bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 backdrop-blur-md" 
-          onClick={handleLogout}
+        <ButtonComponent
+          variant="danger"
+          size="lg"
+          className="w-full bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 backdrop-blur-md"
+          loading={loading} onClick={handleLogout}
         >
           退出登录
         </ButtonComponent>
       </div>
 
-      <Popup 
-        visible={posterVisible} 
-        onMaskClick={() => setPosterVisible(false)} 
+      <Popup
+        visible={posterVisible}
+        onMaskClick={() => setPosterVisible(false)}
         bodyStyle={{ backgroundColor: "transparent" }}
       >
-        <div className="p-6 bg-[#241108]/95 backdrop-blur-3xl rounded-t-3xl border-t border-white/15 pb-10">
-          <h3 className="text-xl font-bold text-white mb-2 tracking-wide text-center">AI 个性化海报</h3>
-          <p className="text-xs text-white/50 text-center mb-6">根据游览记录自动生成，可保存至相册</p>
-          
+        <div className="lake-poster-dialog">
+          <h3 className="text-xl font-bold text-white mb-2 tracking-wide text-center">旅行海报</h3>
+          <p className="text-xs text-white/50 text-center mb-6">根据游览记录自动生成，可下载为图片</p>
+
           <div className="poster-preview-wrap flex justify-center mb-6">
-            <canvas ref={canvasRef} width={720} height={1080} className="profile-poster-canvas rounded-2xl border border-white/20 shadow-2xl max-w-full" />
+            <canvas ref={canvasRef} width={720} height={1080} className="lake-poster-canvas" />
           </div>
-          
+
           <div className="flex gap-3">
             <ButtonComponent variant="secondary" className="flex-1" onClick={() => void drawPoster()}>重新生成</ButtonComponent>
             <ButtonComponent variant="primary" className="flex-1 shadow-lg shadow-amber-500/30" onClick={() => void savePoster()}>一键保存</ButtonComponent>
@@ -1103,9 +964,9 @@ export default function ProfilePage() {
   );
 
   return (
-    <ImmersivePage bgImage="/images/lugu-hero.png">
+    <div className="lake-workspace">
       {loggedIn ? renderAuth() : renderUnauth()}
-    </ImmersivePage>
+    </div>
   );
 }
 

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Toast, Modal, ImageUploader } from "antd-mobile";
-import { ImmersivePage, CardComponent, ButtonComponent, GlassInput } from "../components/SharedUI";
-import { Html5Qrcode } from "html5-qrcode";
-import { getUserSessionUsername, hasUserSession, withUserSessionPath } from "../auth";
-import { buildAssetUrl, createFootprint, fetchLocationById, fetchTrackingState, getUserToken, saveTrackingState } from "../api";
+import { ButtonComponent, GlassInput } from "../components/SharedUI";
+import "../traveler-tools.css";
+import { getUserSessionUsername, hasUserSession, setUserSession } from "../auth";
+import { buildAssetUrl, createFootprint, fetchCurrentUser, fetchLocationById, fetchTrackingState, getUserToken, saveTrackingState } from "../api";
 import {
   getTrackingState,
   recordTrackingPoint,
@@ -27,18 +27,18 @@ function parseLocationIdFromText(text) {
       const parsed = JSON.parse(normalizedText);
       normalizedText = String(parsed?.scan_content || parsed?.scanContent || parsed?.location_id || parsed?.locationId || normalizedText).trim();
     } catch {
-      // ignore JSON parse failures and fall back to text matching
+      // 旧二维码也可能直接包含文本链接。
     }
   }
 
-  const pathMatch = normalizedText.match(/\/locations\/(\d+)/);
-  if (pathMatch?.[1]) return Number(pathMatch[1]);
+  const pathMatch = normalizedText.match(/\/locations\/(\d+)(?:[/?#]|$)/);
+  if (pathMatch?.[1]) normalizedText = pathMatch[1];
 
   const urlMatch = normalizedText.match(/[?&](?:location_id|locationId)=(\d+)/i);
-  if (urlMatch?.[1]) return Number(urlMatch[1]);
+  if (urlMatch?.[1]) normalizedText = urlMatch[1];
 
   const plainNumber = Number(normalizedText);
-  if (Number.isFinite(plainNumber) && plainNumber > 0) {
+  if (/^[1-9]\d*$/.test(normalizedText) && Number.isSafeInteger(plainNumber)) {
     return plainNumber;
   }
 
@@ -502,14 +502,28 @@ async function normalizeUploadItemToFile(item, index = 0) {
 
 export default function CheckinPage() {
   const navigate = useNavigate();
-  const sessionUsername = getUserSessionUsername();
-  const isAuthenticated = hasUserSession();
+  const [sessionUsername, setSessionUsername] = useState(getUserSessionUsername);
+  const signedIn = hasUserSession();
+  const isAuthenticated = signedIn && Boolean(sessionUsername);
+  // 旧版本仅保存会话标记。恢复用户名后才能读写该游客的轨迹及草稿。
+  useEffect(() => {
+    if (!signedIn || sessionUsername) return;
+    let active = true;
+    fetchCurrentUser(getUserToken()).then(user => {
+      if (!active || !user?.username) return;
+      setUserSession("", user.username);
+      setSessionUsername(user.username);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [signedIn, sessionUsername]);
   const persistedTrackingState = getTrackingState(sessionUsername);
 
   const mapRef = useRef(null);
   const amapRef = useRef(null);
   const amapAuthFailedRef = useRef(false);
-  const [mapRequested, setMapRequested] = useState(true);
+  const [mapRequested, setMapRequested] = useState(false);
+  const [mapAttempt, setMapAttempt] = useState(0);
+  const submitLock = useRef(false);
   const polylineRef = useRef(null);
   const markerRef = useRef(null);
   const watchIdRef = useRef(null);
@@ -539,12 +553,17 @@ export default function CheckinPage() {
   const [submitting, setSubmitting] = useState(false);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState("");
+  const [activeTool, setActiveTool] = useState("checkin");
   const [mapFullscreen, setMapFullscreen] = useState(false);
   const [cameraSupported, setCameraSupported] = useState(true);
   const [trackingUpdatedAt, setTrackingUpdatedAt] = useState(persistedTrackingState.updatedAt || "");
   const trackPointsLengthRef = useRef(Array.isArray(persistedTrackingState.trackPoints) ? persistedTrackingState.trackPoints.length : 0);
   const draftHydratedRef = useRef(false);
   const draftSaveTimerRef = useRef(null);
+  const lastSavedPayload = useRef("");
+  const resetSequence = useRef(0);
+  const resetStorageKey = "lugu_pending_track_reset_" + sessionUsername;
+  const pendingReset = useRef(0);
   const trackingSyncReadyRef = useRef(false);
   const trackingSyncRetryTimerRef = useRef(null);
   const trackingSyncRetryDelayRef = useRef(1000);
@@ -555,11 +574,14 @@ export default function CheckinPage() {
   const resolvedApiBaseUrl = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL || "");
 
   function flushTrackingSyncOnPageHide() {
-    if (!isAuthenticated || !trackingSyncReadyRef.current || typeof window === "undefined") {
+    if (!isAuthenticated || sessionUsername !== getUserSessionUsername() || !trackingSyncReadyRef.current || typeof window === "undefined") {
       return;
     }
 
     const payload = toTrackingApiPayload(getTrackingState(sessionUsername));
+    const serialized = JSON.stringify(payload);
+    if (trackingSyncInFlightRef.current || (!pendingReset.current && serialized === lastSavedPayload.current)) return;
+    if (pendingReset.current) payload.replace_track_points = true;
     const csrfToken = readCookieValue(csrfCookieName);
     const endpoint = `${resolvedApiBaseUrl}/api/tracking/me` || "/api/tracking/me";
     const headers = {
@@ -576,7 +598,7 @@ export default function CheckinPage() {
         keepalive: true,
         headers,
         body: JSON.stringify(payload),
-      });
+      }).catch(() => {});
     } catch {
       // ignore best-effort keepalive sync errors
     }
@@ -592,7 +614,7 @@ export default function CheckinPage() {
   }
 
   function scheduleTrackingSync(delayMs = 500) {
-    if (!trackingSyncReadyRef.current) {
+    if (disposedRef.current || !trackingSyncReadyRef.current) {
       return;
     }
 
@@ -608,20 +630,32 @@ export default function CheckinPage() {
   }
 
   async function flushTrackingSync() {
-    if (!isAuthenticated || !trackingSyncReadyRef.current || trackingSyncInFlightRef.current) {
+    if (!isAuthenticated || sessionUsername !== getUserSessionUsername() || !trackingSyncReadyRef.current || trackingSyncInFlightRef.current) {
       return;
     }
 
     trackingSyncInFlightRef.current = true;
     trackingSyncDirtyRef.current = false;
     const payload = toTrackingApiPayload(getTrackingState(sessionUsername));
+    const serialized = JSON.stringify(payload);
+    const reset = pendingReset.current;
+    if (!reset && serialized === lastSavedPayload.current) {
+      trackingSyncInFlightRef.current = false;
+      return;
+    }
+    if (reset) payload.replace_track_points = true;
     let failed = false;
 
     try {
       const remoteState = await saveTrackingState(payload);
       trackingSyncRetryDelayRef.current = 1000;
 
-      if (!trackingSyncDirtyRef.current && remoteState) {
+      lastSavedPayload.current = serialized;
+      if (reset && pendingReset.current === reset) {
+        pendingReset.current = 0;
+        try { window.localStorage.removeItem(resetStorageKey); } catch { /* 可继续在内存中记录。 */ }
+      }
+      if (!disposedRef.current && !pendingReset.current && !trackingSyncDirtyRef.current && remoteState) {
         const normalizedRemoteState = normalizeRemoteTrackingState(remoteState);
         setTrackingState(sessionUsername, (currentState) => {
           const currentPoints = Array.isArray(currentState?.trackPoints) ? currentState.trackPoints : [];
@@ -629,13 +663,15 @@ export default function CheckinPage() {
           const currentUpdatedAt = Date.parse(currentState?.updatedAt || "") || 0;
           const remoteUpdatedAt = Date.parse(normalizedRemoteState.updatedAt || "") || 0;
 
-          return {
+          const merged = {
             ...currentState,
             tracking: Boolean(normalizedRemoteState.tracking),
             gps: normalizedRemoteState.gps || currentState.gps,
             trackPoints: remotePoints.length >= currentPoints.length ? remotePoints : currentPoints,
             updatedAt: remoteUpdatedAt >= currentUpdatedAt ? normalizedRemoteState.updatedAt : currentState.updatedAt,
           };
+          lastSavedPayload.current = JSON.stringify(toTrackingApiPayload(merged));
+          return merged;
         });
       }
     } catch {
@@ -655,14 +691,6 @@ export default function CheckinPage() {
     if (trackingSyncDirtyRef.current) {
       scheduleTrackingSync(300);
     }
-  }
-
-  function handleBack() {
-    if (window.history.length > 1) {
-      navigate(-1);
-      return;
-    }
-    navigate(withUserSessionPath("/home"), { replace: true });
   }
 
   function ensureAuthenticated(actionLabel = "使用该功能") {
@@ -749,6 +777,10 @@ export default function CheckinPage() {
       };
     }
 
+    lastSavedPayload.current = "";
+    try {
+      if (window.localStorage.getItem(resetStorageKey) === "1") pendingReset.current = ++resetSequence.current;
+    } catch { /* 无持久化存储时，本次会话仍可清空。 */ }
     async function hydrateRemoteTrackingState() {
       try {
         const remoteState = await fetchTrackingState();
@@ -757,17 +789,18 @@ export default function CheckinPage() {
         }
 
         const normalizedRemoteState = normalizeRemoteTrackingState(remoteState);
+        lastSavedPayload.current = JSON.stringify(toTrackingApiPayload(normalizedRemoteState));
 
         const localState = getTrackingState(sessionUsername);
         const remoteUpdatedAt = Date.parse(normalizedRemoteState.updatedAt || "") || 0;
         const localUpdatedAt = Date.parse(localState.updatedAt || "") || 0;
 
-        if (remoteUpdatedAt >= localUpdatedAt || localState.trackPoints.length === 0) {
+        if (!pendingReset.current && (remoteUpdatedAt >= localUpdatedAt || localState.trackPoints.length === 0)) {
           setTrackingState(sessionUsername, normalizedRemoteState);
         }
         setTrackingUpdatedAt(normalizedRemoteState.updatedAt || localState.updatedAt || "");
       } catch {
-        // keep using local cached state when the server is unavailable
+        // 服务不可用时继续使用本地轨迹。
       } finally {
         if (!cancelled) {
           trackingSyncReadyRef.current = true;
@@ -843,7 +876,7 @@ export default function CheckinPage() {
         setMoodText("");
         setFiles([]);
         setSubmitting(false);
-        setMapRequested(true);
+        setMapRequested(false);
         draftHydratedRef.current = true;
         return;
       }
@@ -867,7 +900,7 @@ export default function CheckinPage() {
       setFiles(restoredFiles.filter(Boolean));
       setScannedQrText(typeof draft.scannedQrText === "string" ? draft.scannedQrText : "");
       setScanModalVisible(!!draft.scanModalVisible);
-      setMapRequested(draft.mapRequested !== undefined ? !!draft.mapRequested : true);
+      setMapRequested(Boolean(draft.mapRequested));
 
       draftHydratedRef.current = true;
     };
@@ -891,7 +924,7 @@ export default function CheckinPage() {
         const storedFiles = await Promise.all(
           files.map(async (item, index) => {
             if (!item?.file) return null;
-            const dataUrl = await fileToDataUrl(item.file);
+            const dataUrl = item.url?.startsWith("data:") ? item.url : await fileToDataUrl(item.file);
             return {
               fileName: item.file?.name || `checkin-photo-${index}`,
               mimeType: item.file?.type || "image/jpeg",
@@ -949,6 +982,7 @@ export default function CheckinPage() {
         script.async = true;
         script.onload = () => resolve(window.AMap);
         script.onerror = () => {
+          script.remove();
           window.__amapScriptPromise = null;
           reject(new Error("高德地图脚本加载失败"));
         };
@@ -964,29 +998,25 @@ export default function CheckinPage() {
     }
   };
 
-  // 计算是否可以提交
-  const canSubmit = useMemo(() => {
-    const hasLocationInfo = Boolean(String(locationId || "").trim());
-    const hasMoodInfo = Boolean(String(moodText || "").trim());
-    return hasLocationInfo || hasMoodInfo;
-  }, [locationId, moodText]);
+  const hasGps = gps.lat !== "" && gps.lon !== "" && gps.lat != null && gps.lon != null;
+  const validLocation = /^[1-9]\d*$/.test(locationId.trim()) && Number.isSafeInteger(Number(locationId));
+  const canSubmit = locationId.trim() ? validLocation : (Boolean(moodText.trim()) || hasGps);
 
   // 初始化地图
   useEffect(() => {
     let isMounted = true;
     disposedRef.current = false;
-    const currentOrigin = typeof window !== "undefined" ? window.location.origin : "";
+
     const aMapKey = import.meta.env.VITE_AMAP_KEY;
     const aMapSecurityJsCode = import.meta.env.VITE_AMAP_SECURITY_JS_CODE;
     amapAuthFailedRef.current = false;
-    if (ipHttpAccess) {
-      setMapError("当前是服务器IP的HTTP访问，地图需要把当前 IP 加入高德 Web JS API 白名单；摄像头和定位仍建议使用 HTTPS 或 localhost。");
-    }
+    setMapLoaded(false);
+    setMapError("");
     
     // 如果没有配置Key，则跳过地图加载
     if (!aMapKey) {
       setMapLoaded(false);
-      setMapError("未配置高德地图 Key");
+      setMapError("此站点暂未启用地图。你仍可扫码或填写景点编号打卡。");
       return;
     }
 
@@ -997,12 +1027,8 @@ export default function CheckinPage() {
       event?.stopImmediatePropagation?.();
       if (!isMounted) return;
       amapAuthFailedRef.current = true;
-      const details = currentOrigin ? `当前访问来源: ${currentOrigin}` : "";
-      const reason = message.includes("INVALID_USER_DOMAIN")
-        ? "高德鉴权失败（INVALID_USER_DOMAIN）。请把当前访问域名或IP加入高德 Web JS API 白名单，并确认 Key 与安全密钥属于同一个高德应用。"
-        : "高德地图运行时异常。当前环境可能不满足高德 Web JS API 的白名单或资源加载要求。";
-      setMapError(`${reason}${details}`);
-      Toast.show({ content: "地图暂不可用，请先使用扫码或手动输入景点ID" });
+      setMapLoaded(false);
+      setMapError("地图服务暂不可用，你仍可继续填写打卡记录。");
     };
 
     if (typeof window !== "undefined") {
@@ -1026,12 +1052,7 @@ export default function CheckinPage() {
       } catch (error) {
         console.error("高德地图加载失败，请检查API Key是否有效", error);
         if (isMounted) {
-          const originHint = currentOrigin ? `当前访问来源: ${currentOrigin}` : "";
-          setMapError(`地图脚本加载失败，请检查 VITE_AMAP_KEY、VITE_AMAP_SECURITY_JS_CODE、Web JS API 权限、域名/IP 白名单和网络是否可访问 webapi.amap.com。${originHint}`);
-          Toast.show({ 
-            content: "地图加载失败，请检查高德 Key、安全密钥、Web JS API 权限和白名单配置",
-            duration: 5
-          });
+          setMapError("地图连接失败，请检查网络后重试。");
         }
       }
     };
@@ -1056,9 +1077,7 @@ export default function CheckinPage() {
       } catch (error) {
         console.error("地图初始化失败:", error);
         if (isMounted) {
-          const originHint = currentOrigin ? `当前访问来源: ${currentOrigin}` : "";
-          setMapError(`地图初始化失败，可能是高德 Key/安全密钥无效，或未开通 Web JS API。${originHint}`);
-          Toast.show({ content: "地图初始化失败，请检查高德 Key、安全密钥和白名单后重试" });
+          setMapError("地图暂时无法显示，请稍后重试。");
         }
       }
     };
@@ -1072,9 +1091,10 @@ export default function CheckinPage() {
       }
       polylineRef.current = null;
       markerRef.current = null;
+      amapRef.current?.destroy?.();
       amapRef.current = null;
     };
-  }, [mapRequested, ipHttpAccess]);
+  }, [mapRequested, mapAttempt]);
 
   useEffect(() => {
     return () => {
@@ -1148,7 +1168,7 @@ export default function CheckinPage() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [mapFullscreen, mapLoaded]);
+  }, [mapFullscreen, mapLoaded, activeTool]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
@@ -1163,15 +1183,6 @@ export default function CheckinPage() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
-
-  useEffect(() => {
-    if (!mapRequested) {
-      setMapLoaded(false);
-      if (!mapError) {
-        setMapError("地图默认按需加载。点击下方按钮后再初始化高德地图，可避免因域名白名单问题影响页面切换。");
-      }
-    }
-  }, [mapRequested]);
 
   function focusMapOnPosition(lat, lon, zoom = 16) {
     if (!amapRef.current || amapAuthFailedRef.current) {
@@ -1351,13 +1362,11 @@ export default function CheckinPage() {
   function resetTrack() {
     stopTracking();
     lastAcceptedTrackPointRef.current = null;
+    pendingReset.current = ++resetSequence.current;
+    try { window.localStorage.setItem(resetStorageKey, "1"); } catch { /* 网络恢复后仍会重试。 */ }
+    trackingSyncDirtyRef.current = true;
     resetTrackingState(sessionUsername);
-    void saveTrackingState({
-      tracking: false,
-      gps: { lat: "", lon: "" },
-      track_points: [],
-      replace_track_points: true,
-    }).catch(() => null);
+    void flushTrackingSync();
     if (polylineRef.current) {
       polylineRef.current.setMap(null);
       polylineRef.current = null;
@@ -1404,37 +1413,33 @@ export default function CheckinPage() {
       return false;
     }
 
-    const normalizedQrContent = typeof qrContent === "string" ? qrContent.trim() : "";
-
-    const formData = new FormData();
-    if (locationId) {
-      formData.append("location_id", locationId);
-    }
-    if (gps.lat && gps.lon) {
-      formData.append("gps_lat", gps.lat);
-      formData.append("gps_lon", gps.lon);
-    }
-    formData.append("mood_text", moodText);
-    if (normalizedQrContent) {
-      formData.append("qr_content", normalizedQrContent);
-    }
-    let appendedPhotos = 0;
-    for (let index = 0; index < files.length; index += 1) {
-      const normalizedFile = await normalizeUploadItemToFile(files[index], index);
-      if (!normalizedFile) {
-        continue;
-      }
-      formData.append("photos", normalizedFile);
-      appendedPhotos += 1;
-    }
-
-    if (files.length > 0 && appendedPhotos === 0) {
-      Toast.show({ content: "照片读取失败，请重新选择后再试" });
-      return false;
-    }
-
+    if (submitLock.current) return false;
+    submitLock.current = true;
     setSubmitting(true);
     try {
+      const normalizedQrContent = typeof qrContent === "string" ? qrContent.trim() : "";
+
+      const formData = new FormData();
+      if (locationId) {
+        formData.append("location_id", locationId);
+      }
+      if (hasGps) {
+        formData.append("gps_lat", gps.lat);
+        formData.append("gps_lon", gps.lon);
+      }
+      formData.append("mood_text", moodText);
+      if (normalizedQrContent) {
+        formData.append("qr_content", normalizedQrContent);
+      }
+      for (let index = 0; index < files.length; index += 1) {
+        const normalizedFile = await normalizeUploadItemToFile(files[index], index);
+        if (!normalizedFile) {
+          Toast.show({ content: "照片读取失败，请重新选择后再试" });
+          return false;
+        }
+        formData.append("photos", normalizedFile);
+      }
+
       const result = await createFootprint(formData, getUserToken() || "cookie-session");
       if (!locationId && result?.location_name) {
         Toast.show({ content: `打卡成功，已自动匹配景点：${result.location_name}` });
@@ -1444,9 +1449,10 @@ export default function CheckinPage() {
       setMoodText("");
       setFiles([]);
       setLocationId("");
+      setActiveSpot(null);
       setScannedQrText("");
       setScanModalVisible(false);
-      resetTrack();
+      clearCheckinDraft(sessionUsername);
       return true;
     } catch (error) {
       if (error?.response?.status === 401) {
@@ -1464,6 +1470,7 @@ export default function CheckinPage() {
       Toast.show({ content: error?.response?.data?.detail || "打卡失败，请稍后再试" });
       return false;
     } finally {
+      submitLock.current = false;
       setSubmitting(false);
     }
   }
@@ -1537,13 +1544,13 @@ export default function CheckinPage() {
       return;
     }
 
-    const permissionGranted = await requestCameraPermission(() => setCameraSupported(false));
-    if (!permissionGranted) {
-      return;
-    }
-
+    if (scanLoading) return;
     setScanLoading(true);
     try {
+      const permissionGranted = await requestCameraPermission(() => setCameraSupported(false));
+      if (!permissionGranted || disposedRef.current) return;
+      const { Html5Qrcode } = await import("html5-qrcode");
+      if (disposedRef.current) return;
       setScanEnabled(true);
       await waitForQrReaderReady();
 
@@ -1554,7 +1561,9 @@ export default function CheckinPage() {
       const instance = new Html5Qrcode("qr-reader");
       scannerRef.current = instance;
 
+      let processed = false;
       const onScanSuccess = async (decodedText) => {
+        if (processed) return;
         if (disposedRef.current) {
           return;
         }
@@ -1564,6 +1573,7 @@ export default function CheckinPage() {
           return;
         }
 
+        processed = true;
         setLocationId(String(parsedId));
         setScannedQrText(decodedText);
         try {
@@ -1572,7 +1582,7 @@ export default function CheckinPage() {
         } catch {
           setActiveSpot(null);
         }
-        setScanModalVisible(false);
+        setScanModalVisible(true);
         Toast.show({ content: `扫码成功，已识别景点ID: ${parsedId}，可继续填写心情后再确认打卡` });
         await stopScan();
       };
@@ -1595,6 +1605,10 @@ export default function CheckinPage() {
       for (const cameraOption of cameraCandidates) {
         try {
           await instance.start(cameraOption, scanConfig, onScanSuccess);
+          if (disposedRef.current) {
+            await instance.stop();
+            return;
+          }
           started = true;
           break;
         } catch (error) {
@@ -1620,251 +1634,77 @@ export default function CheckinPage() {
   }
 
   return (
-    <ImmersivePage bgImage="/images/lugu-scenery.jpg" className="checkin-theme page-fade-in pb-[env(safe-area-inset-bottom)]">
-      <div className="mb-3">
-        <button type="button" className="app-glass-back-btn" onClick={handleBack} aria-label="返回上一页">
-          <LucideIcon name="ChevronLeft" size={18} color="currentColor" />
-        </button>
+    <div className="lake-workspace">
+      <header className="lake-heading"><h1>湖畔打卡</h1><p>沿湖记录行走的轨迹，把这一站的风景写进手记。</p></header>
+      {!isAuthenticated && <div className="lake-notice">
+        <span>登录后即可记录轨迹、扫码和保存打卡。</span>
+        <button className="lake-text-link" onClick={() => navigate("/me")}>游客登录 <LucideIcon name="ArrowRight" size={15} /></button>
+      </div>}
+      <div className="lake-checkin-switch" aria-label="打卡工具">
+        <button type="button" aria-controls="checkin-entry" aria-pressed={activeTool === "checkin"} onClick={() => setActiveTool("checkin")}><LucideIcon name="BookOpen" size={17} />景点打卡</button>
+        <button type="button" aria-controls="checkin-map" aria-pressed={activeTool === "map"} onClick={() => setActiveTool("map")}><LucideIcon name="Map" size={17} />轨迹地图</button>
       </div>
-
-      <div className="hero-shell checkin-hero mb-3">
-        <div className="hero-kicker">Check-in Trail</div>
-        <h1 className="page-title m-0">地图打卡</h1>
-        <p className="hero-copy">使用高德地图实时定位绘制移动轨迹，通过二维码完成景点打卡。</p>
-      </div>
-
-      {!isAuthenticated && (
-        <div className="checkin-alert mb-4 rounded-2xl px-4 py-3 text-xs leading-5">
-          当前未登录，轨迹记录、扫码打卡和打卡提交均已禁用。请先登录游客账号后再使用。
-          <ButtonComponent
-            variant="primary"
-            onClick={() => navigate("/me")}
-            className="mt-3 text-xs font-bold"
-          >
-            去登录
-          </ButtonComponent>
-        </div>
-      )}
-
-      {/* 地图卡片 */}
-      <CardComponent
-        variant="glass"
-        className={`checkin-card p-0 overflow-hidden mb-4 h-64 ${mapFullscreen ? "checkin-map-fullscreen-card" : ""}`}
-      >
-        <div 
-          ref={mapRef} 
-          style={{ width: "100%", height: "100%", borderRadius: "1rem" }}
-          className="checkin-map-stage relative"
-        >
-          <button
-            type="button"
-            className="checkin-map-fullscreen-btn"
-            onClick={() => setMapFullscreen((current) => !current)}
-            aria-label={mapFullscreen ? "退出全屏地图" : "全屏查看地图"}
-          >
-            <LucideIcon name={mapFullscreen ? "Minimize2" : "Maximize2"} size={16} color="currentColor" />
-            <span>{mapFullscreen ? "退出全屏" : "全屏"}</span>
-          </button>
-          {!mapLoaded && (
-            <div className="checkin-map-overlay absolute inset-0 flex items-center justify-center rounded-xl px-4">
-              <div className="checkin-map-overlay-inner w-full max-w-[18rem] text-center text-sm leading-6 space-y-3">
-                <div>{mapError || (mapRequested ? "地图加载中..." : "地图未启用")}</div>
-                {!mapRequested && (
-                  <ButtonComponent
-                    variant="primary"
-                      onClick={() => setMapRequested(true)}
-                    className="checkin-map-enable-btn text-sm font-bold"
-                  >
-                    启用地图
-                  </ButtonComponent>
-                )}
+      <div className="lake-checkin-grid" data-tool={activeTool}>
+        <div className="lake-checkin-column" id="checkin-map">
+          <section className={`lake-map-frame ${mapFullscreen ? "is-fullscreen" : ""}`} aria-label="环湖地图">
+            <div className="lake-map-canvas" ref={mapRef} />
+            {!mapLoaded && <div className="lake-map-placeholder">
+              <img src="/knowledge-base/locations/nvshen-bay/images/1.jpeg" alt="" />
+              <div><LucideIcon name="Map" size={30} />
+                <p role="status">{mapError || (mapRequested ? "正在连接地图…" : "环湖地图")}</p>
+                {import.meta.env.VITE_AMAP_KEY && (!mapRequested || mapError) &&
+                  <button className="lake-map-enable" onClick={() => { setMapRequested(true); setMapAttempt(n => n + 1); }}>
+                    {mapRequested ? "重新连接" : "打开地图"}
+                  </button>}
               </div>
+            </div>}
+            {(mapLoaded || mapFullscreen) && <button type="button" className="lake-map-expand" aria-pressed={mapFullscreen}
+              onClick={() => setMapFullscreen(value => !value)}>{mapFullscreen ? "退出全屏" : "全屏查看"}</button>}
+          </section>
+          <section className="lake-panel">
+            <div className="lake-panel-head"><h2><LucideIcon name="Navigation" size={20}/>实时轨迹</h2>
+              <span className="lake-tag">{tracking ? "记录中" : "未记录"}</span></div>
+            <p className="lake-helper">{trackPoints.length ? `已记录 ${trackPoints.length} 个定位点` : "开启定位后，行走路线会随位置更新。"}</p>
+            {trackingUpdatedAt && trackPoints.length > 0 && <p className="lake-helper">最近更新 {new Date(trackingUpdatedAt).toLocaleString("zh-CN")}</p>}
+            <div className="lake-tool-actions">
+              <ButtonComponent loading={isStartingTrack} disabled={!isAuthenticated} onClick={tracking ? stopTracking : startTracking}>
+                {tracking ? "停止记录" : "开始记录"}</ButtonComponent>
+              <ButtonComponent variant="secondary" loading={isLocating} disabled={!isAuthenticated} onClick={locateMe}>定位当前位置</ButtonComponent>
+              <button className="lake-text-link" disabled={!isAuthenticated || !trackPoints.length}
+                onClick={() => Modal.confirm({ title: "清空轨迹？", content: "已记录的定位点将被清空。", confirmText: "清空", cancelText: "取消", onConfirm: resetTrack })}>清空轨迹</button>
             </div>
-          )}
+            {hasGps && <p className="lake-helper">当前位置 {Number(gps.lat).toFixed(4)}° N · {Number(gps.lon).toFixed(4)}° E</p>}
+          </section>
         </div>
-      </CardComponent>
-
-      {ipHttpAccess && (
-        <div className="checkin-alert mb-4 rounded-2xl px-4 py-3 text-xs leading-5">
-          当前是通过服务器 IP 的 HTTP 方式访问。地图需要高德控制台把这个 IP 加入白名单，摄像头和定位则需要 HTTPS 或 localhost。
-        </div>
-      )}
-
-      {/* 定位控制卡片 */}
-      <CardComponent variant="glass" className="checkin-card mb-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="checkin-section-title font-bold flex items-center gap-2">
-            <LucideIcon name="Navigation" size={18} className="checkin-icon-cyan" />
-            实时轨迹
-          </h3>
-          <span className={`checkin-status text-xs px-2 py-1 rounded-full ${tracking ? 'is-live' : 'is-idle'}`}>
-            {tracking ? "定位中" : "未定位"}
-          </span>
-        </div>
-
-        <div className="space-y-2">
-          <ButtonComponent
-            variant={tracking ? "danger" : "primary"}
-            loading={isStartingTrack}
-            disabled={!isAuthenticated}
-            onClick={tracking ? stopTracking : startTracking}
-           className="text-sm font-bold w-full">
-            {tracking ? "停止实时轨迹" : "开始实时轨迹"}
-          </ButtonComponent>
-          <div className="grid grid-cols-2 gap-2">
-            <ButtonComponent
-              onClick={locateMe}
-              loading={isLocating}
-              disabled={!isAuthenticated}
-             className="w-full checkin-ghost-btn text-sm font-bold">
-              定位我的位置
-            </ButtonComponent>
-            <ButtonComponent
-              onClick={resetTrack}
-              variant="danger"
-              disabled={!isAuthenticated}
-             className="w-full checkin-ghost-btn text-sm font-bold">
-              重置轨迹
-            </ButtonComponent>
-          </div>
-        </div>
-
-        {trackPoints.length > 0 && (
-          <div className="checkin-soft-panel mt-3 p-2 rounded-lg">
-            <p className="checkin-subtle-text text-xs">
-              已记录轨迹点：{trackPoints.length} 个
-            </p>
-            {trackingUpdatedAt ? (
-              <p className="checkin-subtle-text mt-1 text-[11px] opacity-75">
-                最近同步：{new Date(trackingUpdatedAt).toLocaleString()}
-              </p>
-            ) : null}
-          </div>
-        )}
-      </CardComponent>
-
-      {/* 二维码扫描卡片 */}
-      <CardComponent variant="glass" className="checkin-card mb-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="checkin-section-title font-bold flex items-center gap-2">
-            <LucideIcon name="QrCode" size={18} className="checkin-icon-amber" />
-            扫码打卡
-          </h3>
-          <span className="checkin-status is-idle text-xs px-2 py-1 rounded-full">摄像头</span>
-        </div>
-
-        <ButtonComponent
-          variant="primary"
-          loading={scanLoading}
-          disabled={!isAuthenticated}
-          onClick={startScan}
-         className="text-sm font-bold w-full">
-          {scanEnabled ? "关闭扫码" : "扫描管理员二维码"}
-        </ButtonComponent>
-
-        <div
-          id="qr-reader"
-          ref={qrReaderRef}
-          className="checkin-qr-reader mt-3 min-h-[260px] rounded-lg overflow-hidden"
-          style={{ display: scanEnabled || scanLoading ? "block" : "none" }}
-        />
-
-        {!cameraSupported && (
-          <div className="checkin-alert mt-3 p-3 rounded-lg text-xs leading-5">
-            当前浏览器无法直接启用摄像头。请使用 HTTPS 访问页面；如果是服务器 IP 访问，也需要配置 HTTPS 才能使用摄像头。
-          </div>
-        )}
-      </CardComponent>
-
-      {/* 景点选择卡片 */}
-      <CardComponent variant="glass" className="checkin-card mb-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="checkin-section-title font-bold flex items-center gap-2">
-            <LucideIcon name="MapPin" size={18} className="checkin-icon-coral" />
-            景点信息
-          </h3>
-        </div>
-
-        <GlassInput
-          placeholder="景点ID（选填，扫码后自动填充）"
-          value={locationId}
-          disabled={!isAuthenticated}
-          onChange={setLocationId}
-          wrapperClassName="mb-2"
-        />
-
-        {activeSpot && (
-          <div className="checkin-soft-panel p-2 rounded-lg text-xs">
-            <p className="checkin-section-title font-bold mb-1">{activeSpot.name}</p>
-            {activeSpot.description && (
-              <p className="checkin-subtle-text">{activeSpot.description.substring(0, 100)}...</p>
-            )}
-          </div>
-        )}
-      </CardComponent>
-
-      {/* 定位信息卡片 */}
-      {gps.lat && gps.lon && (
-        <CardComponent variant="glass" className="checkin-card mb-4">
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div className="checkin-soft-panel p-2 rounded border">
-              <p className="checkin-subtle-text">纬度</p>
-              <p className="checkin-section-title font-bold text-sm">{parseFloat(gps.lat).toFixed(4)}</p>
+        <div className="lake-checkin-column" id="checkin-entry">
+          <section className="lake-panel">
+            <div className="lake-panel-head"><h2><LucideIcon name="QrCode" size={20}/>识别景点</h2></div>
+            <p className="lake-helper">扫描现场景点二维码，或手动填写景点编号。</p>
+            <div className="lake-scan-fields">
+              <GlassInput aria-label="景点编号" placeholder="景点编号（选填）" inputMode="numeric" value={locationId}
+                disabled={!isAuthenticated} onChange={(value) => { setLocationId(value.trim()); setActiveSpot(null); setScannedQrText(""); }} />
+              <ButtonComponent variant="secondary" loading={scanLoading} disabled={!isAuthenticated} onClick={startScan}>{scanEnabled ? "关闭扫码" : "扫码识别"}</ButtonComponent>
             </div>
-            <div className="checkin-soft-panel p-2 rounded border">
-              <p className="checkin-subtle-text">经度</p>
-              <p className="checkin-section-title font-bold text-sm">{parseFloat(gps.lon).toFixed(4)}</p>
-            </div>
-          </div>
-        </CardComponent>
-      )}
-
-      {/* 打卡表单卡片 */}
-      <CardComponent variant="glass" className="checkin-card mb-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="checkin-section-title font-bold flex items-center gap-2">
-            <LucideIcon name="Heart" size={18} className="checkin-icon-rose" />
-            打卡内容
-          </h3>
+            {locationId && !validLocation && <p className="lake-error" role="status">请输入有效的正整数景点编号。</p>}
+            <div id="qr-reader" ref={qrReaderRef} hidden={!scanEnabled && !scanLoading} />
+            {activeSpot && <p className="lake-helper">{activeSpot.name} · {activeSpot.description}</p>}
+            {(!cameraSupported || ipHttpAccess) && <p className="lake-helper">摄像头与定位需要 HTTPS 或 localhost；也可手动填写景点编号。</p>}
+          </section>
+          <section className="lake-panel">
+            <div className="lake-panel-head"><h2><LucideIcon name="BookOpen" size={20}/>写下这一站</h2></div>
+            <label className="lake-label" htmlFor="checkin-mood">旅行手记</label>
+            <textarea id="checkin-mood" rows={3} placeholder="此刻的湖畔，是什么模样？" value={moodText}
+              onChange={event => setMoodText(event.target.value)} disabled={!isAuthenticated} />
+            <div className="lake-label">随行照片 <small>最多 9 张</small></div>
+            <ImageUploader value={files} onChange={setFiles} disabled={!isAuthenticated} maxCount={9}
+              upload={async (file) => {
+                const normalizedFile = await compressImageFile(file);
+                return { url: await fileToDataUrl(normalizedFile), file: normalizedFile };
+              }} />
+            <ButtonComponent className="lake-save-button" disabled={!isAuthenticated || !canSubmit} loading={submitting} onClick={() => void submitCheckin()}>保存打卡</ButtonComponent>
+          </section>
         </div>
-
-        <GlassInput
-          placeholder="分享你的感受（选填）"
-          inputType="text"
-          value={moodText}
-          disabled={!isAuthenticated}
-          onChange={setMoodText}
-          wrapperClassName="mb-3"
-        />
-
-        <div className="mb-3">
-          <label className="checkin-subtle-text text-xs block mb-2">上传照片</label>
-          <ImageUploader
-            value={files}
-            onChange={setFiles}
-            disabled={!isAuthenticated}
-            maxCount={9}
-            upload={async (file) => {
-              const normalizedFile = await compressImageFile(file);
-              const stableUrl = await fileToDataUrl(normalizedFile);
-              return {
-                url: typeof stableUrl === "string" ? stableUrl : URL.createObjectURL(file),
-                file: normalizedFile,
-              };
-            }}
-          />
-        </div>
-
-        <ButtonComponent
-          variant="primary"
-          loading={submitting}
-          disabled={!isAuthenticated || !canSubmit}
-          onClick={() => void submitCheckin()}
-          className="w-full font-bold text-base py-2">
-          {!isAuthenticated ? "请先登录" : (canSubmit ? "确认打卡" : "请填写景点ID或心情")}
-        </ButtonComponent>
-      </CardComponent>
-
+      </div>
       <Modal
         className="checkin-modal"
         visible={scanModalVisible}
@@ -1883,6 +1723,6 @@ export default function CheckinPage() {
           { key: "checkin", text: "确认打卡", primary: true, onClick: () => void submitCheckin(scannedQrText) },
         ]}
       />
-    </ImmersivePage>
+    </div>
   );
 }
