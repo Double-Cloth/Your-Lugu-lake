@@ -1,169 +1,77 @@
-# API 指南（当前实现）
+# API 指南
 
-## 基础信息
+Compose 默认从宿主机的 `http://localhost:18000` 访问 API，单独运行 Uvicorn 默认使用 `http://127.0.0.1:8000`。浏览器正常使用前端同源的 `/api` 和 `/uploads`。完整请求及响应结构可在后端 `/docs` 查看。
 
-- Base URL: `http://localhost:8000`
-- Swagger: `http://localhost:8000/docs`
-- 鉴权方式: `HttpOnly Cookie`（兼容 Bearer）
-- 写请求防护: `X-CSRF-Token` 头（值来自 `lugu_csrf_token` Cookie）
+## 会话与用户
 
-说明：当前接口返回为业务对象本身（并非统一 `{code,message,data}` 包装）。
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /health` | 成功返回 `{"status":"ok"}` |
+| `GET /api/auth/password-public-key` | 获取 `enabled`、`algorithm` 和可选的 RSA 公钥 |
+| `POST /api/auth/register`、`POST /api/auth/login` | 提交 `username` 和 `password`。服务端设置会话与 CSRF Cookie，返回 `ok`、`username`、`role` |
+| `GET /api/auth/me` | 当前用户的 ID、用户名、角色和创建时间 |
+| `PUT /api/auth/me` | 可提交新用户名与密码。成功改名会更新会话 Cookie |
+| `POST /api/auth/logout` | 清除会话与 CSRF Cookie |
 
-## 健康检查
+浏览器携带 Cookie 访问受保护的写接口时，从 `lugu_csrf_token` 读取值并设置 `X-CSRF-Token`。名称可通过配置更改。启用密码传输加密时，前端按公钥配置处理密码。
 
-### `GET /health`
+## 景点与知识库
+
+| 方法与路径 | 返回值 |
+| --- | --- |
+| `GET /api/locations` | 数据库景点数组 |
+| `GET /api/locations/{location_id}` | 数据库中的一处景点 |
+| `GET /api/locations/knowledge-base/index` | 源索引及其 `locations` 数组 |
+| `GET /api/locations/knowledge-base/{slug}` | 指定景点的 `info.json` |
+| `GET /api/locations/knowledge-base/{slug}/images` | 图片文件名数组 `images` 及对应目录 `basePath`，无图片目录时返回空数组 |
+
+`/knowledge-base/locations/index.json` 是前端静态资源路径。Vite 会将每个源索引条目补全为包含介绍、图片清单等字段的记录。游客分享知识库景点时使用 slug，打卡、二维码及管理员修改操作使用数据库 ID。两类 ID 可能重号。
+
+## 足迹与轨迹
+
+`POST /api/footprints` 使用 `multipart/form-data` 并要求游客登录。
+
+| 字段 | 用法 |
+| --- | --- |
+| `location_id` | 可选的数据库景点 ID |
+| `qr_content` | 扫码时提交原文，由服务端校验该景点的有效二维码 |
+| `gps_lat`、`gps_lon` | 成对提交，纬度范围 −90 至 90，经度范围 −180 至 180。未指定景点时按位置寻找邻近景点 |
+| `mood_text` | 可只填心情。无景点和坐标时归入“未指定景点” |
+| `photos`、`photo` | 多图可重复发送 `photos`，兼容单图字段 `photo`。合计最多 9 张，每张最多 12 MiB。支持 JPEG、PNG、WebP、GIF、BMP、AVIF，以服务端图像解码能力为准 |
+
+成功响应包含打卡 `id`、`location_id`、`location_name`、首张 `photo_url` 及全部 `photo_urls`。通过 `GET /api/footprints/me` 查询个人记录。
+
+`GET /api/tracking/me` 返回 `tracking`、`gps`、`track_points` 和 `updated_at`。首次读取为空，尚无保存时间。`PUT /api/tracking/me` 接收以下结构。默认合并并去重，显式设置 `replace_track_points: true` 会替换轨迹点。服务器保留最近 3000 个点。
 
 ```json
-{"status":"ok"}
+{"tracking":true,"gps":{"lat":"27.7","lon":"100.8"},"track_points":[{"lat":27.7,"lon":100.8,"t":1780000000000}]}
 ```
 
-## 认证 ` /api/auth `
+## 路线与对话
 
-### `POST /api/auth/register`
-请求体：
-```json
-{"username":"demo_user","password":"123456"}
-```
-响应示例：
-```json
-{"ok":true,"username":"demo_user","role":"user"}
-```
+| 方法与路径 | 用途 |
+| --- | --- |
+| `POST /api/routes/generate` | 必填 `duration`、`preference`、`group_type`。可加 `pace`、`custom_need`、模板和需求描述。成功后返回 `route`、`route_id`、`saved` |
+| `GET /api/routes/my`、`DELETE /api/routes/{route_id}` | 查看个人历史路线、删除自己的路线 |
+| `POST /api/routes/chat` | 提交 `message`，可加 `scene_context` 和 `session_key`。返回 `reply`、`session_key`、`references` |
+| `GET /api/routes/chat/history`、`DELETE /api/routes/chat/history/{session_key}` | 查看或删除个人会话 |
 
-说明：成功后会通过 Set-Cookie 写入会话 Cookie 与 CSRF Cookie。
+聊天在无密钥或云端不可用时可以返回本地知识库答复。路线生成依赖可用的 DashScope 与至少四处景点，不能生成时返回 503。
 
-### `POST /api/auth/login`
-请求体同上，响应同 `register`。
+## 管理端
 
-### `GET /api/auth/password-public-key`
-用于前端密码传输加密（RSA-OAEP-256）：
-```json
-{"enabled":true,"algorithm":"RSA-OAEP-256","public_key":"-----BEGIN PUBLIC KEY-----..."}
-```
+管理员通过 `GET /api/admin/stats` 读取运营概览。游客、打卡和二维码列表分别位于 `/api/admin/users`、`/api/admin/footprints` 和 `/api/admin/qrcodes`，支持 `page`、`per_page` 分页。
 
-### `POST /api/auth/logout`
-清理会话 Cookie，需要携带 `X-CSRF-Token`。
+| 方法与路径 | 用途 |
+| --- | --- |
+| `POST /api/admin/locations` | 按知识库中已有名称创建或同步数据库景点，请求字段见 `LocationCreate` |
+| `PUT /api/admin/locations/{location_id}` | 部分更新数据库景点 |
+| `DELETE /api/admin/locations/{location_id}` | 删除景点及有关联的打卡、二维码和已匹配的知识库条目。传入的 `kb_slug` 与目标不一致时返回 409 |
+| `POST /api/admin/locations/import-from-file` | 使用 `multipart/form-data` 的 `file` 导入文本或 PDF，最多 20 MiB。响应中逐项返回 `success` 与 `message` |
+| `POST /api/admin/qrcodes/generate/{location_id}` | 生成一个数据库景点的二维码 |
+| `POST /api/admin/qrcodes/generate-from-knowledge-base` | 按知识库批量生成 |
+| `GET /api/admin/qrcodes/batch-export`、`GET /api/admin/qrcodes/file/{file_name}` | 下载 ZIP 或单张码图 |
 
-### `GET /api/auth/me`
-需登录，返回用户信息：
-```json
-{"id":1,"username":"demo_user","role":"user","created_at":"2026-03-26T..."}
-```
+## 常见状态
 
-### `PUT /api/auth/me`
-请求体（字段可选）：
-```json
-{"username":"new_name","password":"new_pass_123"}
-```
-需要携带 `X-CSRF-Token`。
-
-## 景点 ` /api/locations `
-
-### `GET /api/locations`
-返回数据库景点列表。
-
-### `GET /api/locations/{location_id}`
-返回单个数据库景点。
-
-### `GET /api/locations/knowledge-base/{slug}`
-返回知识库 `info.json` 内容。
-
-### `GET /api/locations/knowledge-base/{slug}/images`
-返回：
-```json
-{"slug":"lugu-lake","images":["1.jpg","2.jpg"],"basePath":"/knowledge-base/locations/lugu-lake/images/"}
-```
-
-## 管理景点 ` /api/admin/locations `（管理员）
-
-### `POST /api/admin/locations`
-创建景点（请求体字段与 `LocationCreate` 一致）：
-- `name`, `description`, `audio_url`, `latitude`, `longitude`, `category`, `qr_code_url`
-
-需要携带 `X-CSRF-Token`。
-
-### `PUT /api/admin/locations/{location_id}`
-按字段部分更新。
-
-需要携带 `X-CSRF-Token`。
-
-### `DELETE /api/admin/locations/{location_id}`
-删除景点，返回：
-```json
-{"ok":true}
-```
-
-需要携带 `X-CSRF-Token`。
-
-## 打卡 ` /api/footprints `
-
-### `POST /api/footprints`（游客登录）
-`multipart/form-data` 字段：
-- `location_id` (int)
-- `gps_lat` (float)
-- `gps_lon` (float)
-- `mood_text` (string, optional)
-- `photo` (file, optional)
-
-响应：
-```json
-{"id":123,"photo_url":"/uploads/xxx.jpg"}
-```
-
-需要携带 `X-CSRF-Token`。
-
-### `GET /api/footprints/me`
-返回当前用户足迹数组。
-
-## 路线与对话 ` /api/routes `
-
-### `POST /api/routes/generate`
-请求体：
-```json
-{"duration":"one-day","preference":"culture","group_type":"friends"}
-```
-响应：
-```json
-{"route":{}}
-```
-
-需要携带 `X-CSRF-Token`。
-
-### `POST /api/routes/chat`
-请求体：
-```json
-{"message":"你好","system_prompt":"你是导游"}
-```
-响应：
-```json
-{"reply":"..."}
-```
-
-需要携带 `X-CSRF-Token`。
-
-## 管理后台 ` /api/admin `（管理员）
-
-### `GET /api/admin/stats`
-返回统计：
-```json
-{"users":0,"locations":0,"footprints":0,"ai_routes":0}
-```
-
-### `POST /api/admin/qrcodes/generate/{location_id}`
-为景点生成二维码并写回 `qr_code_url`。
-
-需要携带 `X-CSRF-Token`。
-
-### `GET /api/admin/qrcodes/batch-export`
-导出全部二维码 zip（二进制）。
-
-### `GET /api/admin/qrcodes/file/{file_name}`
-下载单个二维码文件。
-
-## 常见错误码
-
-- `400`: 参数问题或业务校验失败
-- `401`: 未登录/Token 无效
-- `403`: 非管理员访问管理接口
-- `404`: 资源不存在
-- `422`: 请求体验证失败 / JSON 解析失败
-- `503`: AI 服务不可用
+401 表示会话无效，403 表示权限或 CSRF 校验失败。404 表示资源不存在，409 表示目标关联有冲突，413 表示文件超出上限，422 表示字段或数据内容校验失败。路线生成遇到 503 时可检查模型配置、景点数量与服务日志。

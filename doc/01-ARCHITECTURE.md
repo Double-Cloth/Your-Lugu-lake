@@ -1,134 +1,44 @@
-# 系统架构设计
+# 系统架构
 
-## 架构总览
-
-```text
-React (Vite + antd-mobile)
-        |
-        | HTTP / JSON + Cookie Session + CSRF
-        v
-FastAPI (`/api/*`)
-        |
-        | SQLAlchemy
-        v
-PostgreSQL
-```
-
-系统同时接入本地知识库目录 `knowledge-base/`：
-- 前端通过 `/knowledge-base/*` 读取静态 JSON 与图片（Vite 插件映射）
-- 后端通过 `/api/locations/knowledge-base/{slug}` 提供知识库回退接口
-
-## 代码结构（当前实现）
-
-### 前端
+游客可直接阅读泸沽湖景点和专题。登录后，行程规划、足迹打卡、旅行绘卷与导览对话共用游客会话。运营人员通过管理端维护景点、导入资料、生成二维码并查看游客统计。
 
 ```text
-frontend/src/
-├─ api.js
-├─ auth.js
-├─ App.jsx
-├─ pages/
-│  ├─ HomePage.jsx
-│  ├─ LuguLakeOverviewPage.jsx
-│  ├─ MosuoCulturePage.jsx
-│  ├─ LocationDetailPage.jsx
-│  ├─ CheckinPage.jsx
-│  ├─ ScrollPage.jsx
-│  ├─ ProfilePage.jsx
-│  └─ admin/
-│     ├─ AdminLoginPage.jsx
-│     └─ AdminDashboardPage.tsx
-└─ components/
-   ├─ PageHeader.jsx
-   └─ AIFloatingBall.jsx
+浏览器
+  ├─ React / Vite 应用 ── 静态主机或 Vite ── /knowledge-base/*
+  ├─ /api/* ──────────── FastAPI ─────────── PostgreSQL
+  │                          └────────────── 知识库 JSON、可选 DashScope
+  └─ /uploads/* ───────── FastAPI ─────────── 持久化上传目录
 ```
 
-### 后端
+## 代码入口
 
-```text
-backend/app/
-├─ main.py
-├─ api/
-│  ├─ auth.py
-│  ├─ locations.py
-│  ├─ routes.py
-│  ├─ footprints.py
-│  ├─ admin.py
-│  └─ deps.py
-├─ core/
-│  ├─ config.py
-│  └─ security.py
-├─ db/
-│  ├─ base.py
-│  └─ session.py
-├─ models/
-│  ├─ user.py
-│  ├─ location.py
-│  ├─ footprint.py
-│  └─ ai_route.py
-└─ schemas/
-   ├─ auth.py
-   ├─ location.py
-   └─ route.py
-```
+| 位置 | 职责 |
+| --- | --- |
+| `frontend/src/App.jsx`、`pages/` | 公共导航、路由、首页、专题、景点、个人工具和管理端。主要次级页面按路由加载 |
+| `frontend/src/api.js`、`auth.js` | 静态知识库、API、Cookie 会话和 CSRF |
+| `frontend/src/store/trackingStore.js` | 当前用户的设备轨迹和本地持久化 |
+| `frontend/vite.config.js` | 开发态静态映射、景点索引聚合、生产构建知识库复制 |
+| `backend/app/api/`、`schemas/` | 请求验证、会话依赖、景点、打卡、轨迹、AI 和管理员接口 |
+| `backend/app/models/`、`db/` | SQLAlchemy 模型、数据库连接和事务 |
+| `backend/app/services/` | 知识库检索、结构化文件写入、轨迹合并和模型调用 |
 
-## 关键业务流
+## 景点内容与身份
 
-### 1. 登录与鉴权
+`knowledge-base/locations/index.json` 登记每处景点的 `slug`、知识库 ID 和名称。开发服务器和静态构建会读取各景点的 `info.json`，将详情合并进对外提供的索引，环湖景点目录一次请求即可取得列表。独立详情文件和原图路径继续有效。
 
-1. 前端调用 `POST /api/auth/login`
-2. 后端设置会话 Cookie（游客与管理员隔离）
-3. 写请求附带 CSRF Header（值来自 CSRF Cookie）
-4. 后续请求默认携带 Cookie，Bearer 仅保留兼容链路
+景点卡片链接使用 `/locations/{slug}`。访问 slug 先读静态详情，缺失时尝试后端知识库接口。管理员生成的二维码使用数据库自增 ID。数字入口并行读取数据库景点和知识库目录，用景点名称关联资料。仅在数据库未返回景点时才按旧知识库 ID 查找。创建打卡、统计和二维码均使用数据库 ID。
 
-### 2. 景点详情加载（前端混合策略）
+## 会话与旅行记录
 
-1. 前端进入 `/locations/:id`
-2. 调用 `fetchLocationDetail(id)`：
-3. 先由 `knowledge-base/locations/index.json` 把 `id -> slug` 映射
-4. 优先读取 `knowledge-base/locations/{slug}/info.json`
-5. 失败时回退 `GET /api/locations/knowledge-base/{slug}`
-6. 再失败回退 `GET /api/locations/{id}`
+1. 注册或登录时后端写入对应角色的 HttpOnly 会话 Cookie 和 CSRF Cookie。已登录的写请求把 CSRF 值放入请求头，API 继续支持已有 Bearer 客户端。
+2. 打卡提交可带景点、成对的经纬度、心情及照片。数据库保存 `footprints` 和 `footprint_media`，上传文件保存在 `UPLOAD_DIR`。同次提交中途失败会回滚记录并清理本次已写照片。
+3. 设备采样记录在本地，并通过 `/api/tracking/me` 合并到用户轨迹。服务端按时间与位置去重，最多保留 3000 个点。
+4. 用户资料以数据库用户 ID 关联历史记录。改名成功后服务端续签会话 Cookie。
 
-### 3. 地图打卡
+## AI 路线与问答
 
-1. 前端扫码解析 `/locations/{id}`
-2. 用户定位 + 上传表单（可含图片）
-3. 调用 `POST /api/footprints`（multipart/form-data）
-4. 后端落库 `footprints`，图片存储到 `/uploads`
+路线生成读取数据库景点，将用户偏好提交给 DashScope，成功后写入 `ai_routes`。缺少密钥、景点不足或上游生成失败时返回 HTTP 503。场景问答使用页面、景点和历史消息检索知识库，可在缺少密钥或云端暂不可用时生成本地回复。会话和消息分别保存在 `chat_sessions`、`chat_messages`。
 
-### 4. AI 路线与对话
+## 运行与发布
 
-- `POST /api/routes/generate`：基于请求偏好 + 景点数据生成路线并入库 `ai_routes`
-- `POST /api/routes/chat`：通用对话，支持 `system_prompt`
-
-## 数据模型（精简）
-
-- `users`: `id`, `username`, `password_hash`, `role`, `created_at`
-- `locations`: `id`, `name`, `description`, `audio_url`, `latitude`, `longitude`, `category`, `qr_code_url`
-- `footprints`: `id`, `user_id`, `location_id`, `check_in_time`, `gps_lat`, `gps_lon`, `mood_text`, `photo_url`
-- `ai_routes`: `id`, `user_id`, `route_json`, `created_at`
-
-## 对外 API 分组
-
-- 认证：`/api/auth/*`
-- 景点：`/api/locations/*`
-- 管理景点：`/api/admin/locations/*`
-- 管理后台：`/api/admin/*`
-- 路线与对话：`/api/routes/*`
-- 打卡：`/api/footprints/*`
-- 健康检查：`/health`
-
-## 部署形态
-
-当前以 Docker Compose 为主：
-- `db`：PostgreSQL
-- `backend`：FastAPI + Uvicorn
-- `frontend`：Vite dev server
-
-知识库以宿主机目录挂载方式接入。
-
-## 文档同步说明
-
-- 首页生态导览已模块化到 `knowledge-base/common/pages/eco-guide/*.json`
-- 专题/景点文案优先维护在 knowledge-base，不再建议前端硬编码
+仓库自带 Compose 运行 PostgreSQL、支持热更新的 Uvicorn 和 Vite 开发服务器。生产发布使用静态构建目录、独立 API 进程以及持久化的数据库、上传目录和知识库。详细步骤见[部署与运维指南](06-DEPLOYMENT.md)。
