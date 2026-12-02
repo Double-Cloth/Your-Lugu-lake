@@ -41,7 +41,7 @@ Compose 默认从宿主机的 `http://localhost:18000` 访问 API，单独运行
 
 成功响应包含打卡 `id`、`location_id`、`location_name`、首张 `photo_url` 及全部 `photo_urls`。通过 `GET /api/footprints/me` 查询个人记录。
 
-`GET /api/tracking/me` 返回 `tracking`、`gps`、`track_points` 和 `updated_at`。首次读取为空，尚无保存时间。`PUT /api/tracking/me` 接收以下结构。默认合并并去重，显式设置 `replace_track_points: true` 会替换轨迹点。服务器保留最近 3000 个点。
+`GET /api/tracking/me` 返回 `tracking`、`gps`、`track_points` 和 `updated_at`。首次读取为空，尚无保存时间。`PUT /api/tracking/me` 接收以下结构。默认合并并去重，显式设置 `replace_track_points: true` 会替换轨迹点，同时传入空经纬度可清除上次位置。服务器保留最近 3000 个点。
 
 ```json
 {"tracking":true,"gps":{"lat":"27.7","lon":"100.8"},"track_points":[{"lat":27.7,"lon":100.8,"t":1780000000000}]}

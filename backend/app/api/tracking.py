@@ -74,10 +74,9 @@ def update_my_tracking_state(
 
     incoming_lat = str(payload.gps.lat or "").strip()
     incoming_lon = str(payload.gps.lon or "").strip()
-    next_gps = {
-        "lat": incoming_lat if incoming_lat else str(current_state["gps"].get("lat") or ""),
-        "lon": incoming_lon if incoming_lon else str(current_state["gps"].get("lon") or ""),
-    }
+    reset_gps = payload.replace_track_points and "gps" in payload.model_fields_set and not (incoming_lat or incoming_lon)
+    previous_gps = {"lat": "", "lon": ""} if reset_gps else current_state["gps"]
+    next_gps = {"lat": incoming_lat or previous_gps["lat"], "lon": incoming_lon or previous_gps["lon"]}
 
     next_state = {
         "tracking": bool(payload.tracking),

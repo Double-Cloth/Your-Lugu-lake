@@ -46,6 +46,21 @@ def test_tracking_first_read_is_empty_and_does_not_write(session):
     assert session.query(UserTrackingState).count() == 1
 
 
+def test_tracking_reset_clears_explicitly_empty_gps(session):
+    user = session.get(User, 1)
+    saved = {"lat": "27.7", "lon": "100.8"}
+    empty = {"lat": "", "lon": ""}
+    for payload, expected in [
+        ({"gps": saved}, saved),
+        ({"gps": empty}, saved),
+        ({"replace_track_points": True}, saved),
+        ({"replace_track_points": True, "gps": empty}, empty),
+    ]:
+        result = update_my_tracking_state(TrackingStateUpdateRequest(**payload), session, user)
+        assert result.gps.model_dump() == expected
+    assert get_my_tracking_state(session, user).gps.model_dump() == empty
+
+
 def test_checkin_photo_failure_keeps_database_and_uploads_in_sync(session, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
     user = session.get(User, 1)
