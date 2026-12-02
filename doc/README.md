@@ -1,31 +1,24 @@
 # 文档中心
 
-## 文档列表
+## 当前手册
 
-- [01-ARCHITECTURE.md](01-ARCHITECTURE.md): 系统架构与数据流
-- [02-QUICKSTART.md](02-QUICKSTART.md): 启动与快速验证
-- [03-API-GUIDE.md](03-API-GUIDE.md): 当前后端接口清单
-- [04-FRONTEND-DEV.md](04-FRONTEND-DEV.md): 前端结构与开发要点
-- [05-BACKEND-DEV.md](05-BACKEND-DEV.md): 后端结构与开发要点
-- [06-DEPLOYMENT.md](06-DEPLOYMENT.md): Docker 部署与运维
-- [07-KNOWLEDGE-BASE-INTEGRATION.md](07-KNOWLEDGE-BASE-INTEGRATION.md): 知识库接入规范
-- [08-LOCATION-DETAIL-REFACTOR.md](08-LOCATION-DETAIL-REFACTOR.md): 景点详情重构说明
-- [09-CSS-UI-OPTIMIZATION.md](09-CSS-UI-OPTIMIZATION.md): 样式体系与 UI 优化
-- [10-CHECKIN-PAGE-REFACTOR.md](10-CHECKIN-PAGE-REFACTOR.md): 打卡页重构说明
-- [11-ADMIN-DASHBOARD-REFACTOR.md](11-ADMIN-DASHBOARD-REFACTOR.md): 管理台重构说明
-- [REFACTOR-SUMMARY.md](REFACTOR-SUMMARY.md): 重构变更摘要
+| 文档 | 阅读场景 |
+| --- | --- |
+| [快速开始](02-QUICKSTART.md) | 首次启动、体验手机导览、本地联调 |
+| [产品说明](../PRODUCT.md) 与 [界面设计](../DESIGN.md) | 理解游客流程、摄影素材和移动端布局 |
+| [系统架构](01-ARCHITECTURE.md) | 理解应用边界、认证及数据流 |
+| [API 指南](03-API-GUIDE.md) | 核对接口、请求和响应 |
+| [前端开发](04-FRONTEND-DEV.md) | 维护路由、交互、首页资源和浏览器验收 |
+| [后端开发](05-BACKEND-DEV.md) | 运行、调试和测试服务 |
+| [部署与运维](06-DEPLOYMENT.md) | 配置反向代理、数据库和持久化 |
+| [知识库接入](07-KNOWLEDGE-BASE-INTEGRATION.md) | 更新景点、图片、专题及其发布产物 |
 
-## 推荐阅读顺序
+## 历次改版记录
 
-1. 先看 [02-QUICKSTART.md](02-QUICKSTART.md)
-2. 再看 [01-ARCHITECTURE.md](01-ARCHITECTURE.md)
-3. 按角色深入：
-4. 前端： [04-FRONTEND-DEV.md](04-FRONTEND-DEV.md)
-5. 后端： [05-BACKEND-DEV.md](05-BACKEND-DEV.md)
-6. 联调时结合 [03-API-GUIDE.md](03-API-GUIDE.md)
-7. 部署看 [06-DEPLOYMENT.md](06-DEPLOYMENT.md)
+以下文档记录了当时的实现，当前页面结构和样式以开发手册及设计规范为准。
 
-## 版本
-
-- 文档基线：2026-04-10
-- 对齐代码分支：当前工作区
+- [景点详情重构](08-LOCATION-DETAIL-REFACTOR.md)
+- [样式优化](09-CSS-UI-OPTIMIZATION.md)
+- [打卡页重构](10-CHECKIN-PAGE-REFACTOR.md)
+- [管理台重构](11-ADMIN-DASHBOARD-REFACTOR.md)
+- [重构摘要](REFACTOR-SUMMARY.md)

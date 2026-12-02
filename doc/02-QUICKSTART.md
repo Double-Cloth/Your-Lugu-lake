@@ -1,104 +1,55 @@
 # 快速开始
 
-## 1. 环境要求
+## 使用 Docker Compose
 
-- Docker / Docker Compose
-- 可选：Node.js 16+（本地前端调试）
-- 可选：Python 3.9+（本地后端调试）
+在仓库根目录准备 `.env`。已存在的配置可以继续使用。
 
-## 2. Docker 一键启动（推荐）
-
-```bash
-git clone <repo-url>
-cd Your-Lugu-lake
-
-# Windows 可用 Copy-Item
-cp .env.example .env
-
-# 启动
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up --build
 ```
 
-启动后访问：
-- 前端：http://localhost:5173
-- 后端文档：http://localhost:18000/docs
-- 健康检查：http://localhost:18000/health
+macOS 和 Linux 使用 `cp -n .env.example .env`。请在首次初始化前设置自己的数据库、会话和管理员密码。访问 `http://localhost:5173`，查看接口文档可打开 `http://localhost:18000/docs`。
 
-## 3. 核心功能体验
+## 体验手机导览
 
-1. 打开首页：体验「景区一览 / 文化导览 / 全域导览 / 生态导览」
-2. 在「我的」注册或登录游客账号
-3. 在「打卡」页扫码或手填景点 ID，提交足迹
-4. 在「文化导览」生成 AI 路线
-5. 进入 `/locations/:id` 查看景点详情（知识库优先）
+1. 从首页选择「探索环湖景点」，搜索「走婚桥」，进入详情并切换图片。
+2. 返回首页，阅读「摩梭文化」或「生态手记」。弱网时首页仍可以使用已加载的照片和导航。
+3. 打开「我的」注册或登录。前往「打卡」填写景点编号或现场扫码，选择照片并记录心情。
+4. 返回个人页，打开旅行绘卷查看记录并导出图片。
+5. 在「行程」选择模板与偏好。云端路线生成需要有效的 DashScope 配置。
 
-## 4. 常用 API 快速验证
+同一局域网内的手机可以访问开发电脑的前端端口。定位、摄像头和 Web Crypto 在手机浏览器中通常需要 HTTPS。电脑浏览器的 localhost 安全上下文只适用于该设备。
 
-### 认证
+## 本地运行前端
 
-```bash
-curl -X POST http://localhost:18000/api/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"username":"demo_user","password":"123456"}'
-
-curl -X POST http://localhost:18000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"demo_user","password":"123456"}'
-```
-
-### 景点
-
-```bash
-curl http://localhost:18000/api/locations
-curl http://localhost:18000/api/locations/1
-curl http://localhost:18000/api/locations/knowledge-base/luyuan-cliff
-```
-
-### 打卡（需 token）
-
-```bash
-curl -X POST http://localhost:18000/api/footprints \
-  -H "Authorization: Bearer <TOKEN>" \
-  -F "location_id=1" \
-  -F "gps_lat=27.6931" \
-  -F "gps_lon=100.7883" \
-  -F "mood_text=天气很好"
-```
-
-## 5. 本地分开运行（可选）
-
-### 前端
-
-```bash
+```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-### 后端
+默认代理目标是 `http://127.0.0.1:8000`。若使用 Compose 中的后端，PowerShell 可先设置 `$env:VITE_PROXY_TARGET='http://127.0.0.1:18000'`，再启动 Vite。Linux 与 macOS 可运行 `VITE_PROXY_TARGET=http://127.0.0.1:18000 npm run dev`。
 
-```bash
+```sh
+npm run build
+npm run preview
+```
+
+构建产物在 `frontend/dist/`，其中包含知识库。预览与开发服务默认使用相同端口，两者同时运行时可传入 `-- --port 4173`。
+
+## 本地运行后端
+
+准备 PostgreSQL 后，使用 Python 3.11 创建虚拟环境，在后端进程环境里设置 `DATABASE_URL` 或对应的 `DB_*`、`POSTGRES_*` 配置。直接从 `backend/` 运行时，可将所需配置写入该目录自己的 `.env`。
+
+```sh
 cd backend
-python -m venv venv
-venv\Scripts\activate   # Windows
-pip install -r requirements.txt
+python -m venv .venv
+# PowerShell 激活命令为 .\.venv\Scripts\Activate.ps1
+# macOS 或 Linux 激活命令为 source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m scripts.seed
 uvicorn app.main:app --reload
 ```
 
-## 6. 常见问题
-
-### Q1: 登录失败或 401
-- 检查浏览器是否正确接收会话 Cookie
-- 检查写请求是否带上 `X-CSRF-Token`
-
-### Q2: 景点详情不显示知识库内容
-- 检查 `knowledge-base/locations/index.json` 是否包含对应 `id/slug`
-- 检查 `knowledge-base/locations/{slug}/info.json` 是否有效 JSON
-
-### Q4: 生态导览某模块不显示
-- 检查 `knowledge-base/common/pages/eco-guide.json` 中 `moduleFiles` 是否指向存在文件
-- 检查子文件（如 `rare-fauna.json`）是否包含 `items` 数组
-
-### Q3: 打卡上传图片失败
-- 检查是否使用 `multipart/form-data`
-- 检查后端 `uploads` 目录权限
+通过 `http://127.0.0.1:8000/health` 验证服务。生产反向代理、Cookie 和持久化设置见[部署指南](06-DEPLOYMENT.md)。
