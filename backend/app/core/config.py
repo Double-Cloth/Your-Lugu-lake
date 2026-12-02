@@ -1,5 +1,7 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pathlib import Path
 from urllib.parse import quote_plus
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -20,6 +22,7 @@ class Settings(BaseSettings):
     dashscope_api_key: str = ""
     dashscope_model: str = "qwen-plus"
     upload_dir: str = "uploads"
+    knowledge_base_dir: str = ""
     cors_origins: str = "*"
     user_session_cookie_name: str = "lugu_user_session"
     admin_session_cookie_name: str = "lugu_admin_session"
@@ -36,6 +39,16 @@ class Settings(BaseSettings):
     session_cookie_domain: str = ""
     seed_admin_username: str = "admin"
     seed_admin_password: str = "admin123"
+
+    @property
+    def knowledge_base_path(self) -> Path:
+        if self.knowledge_base_dir:
+            return Path(self.knowledge_base_dir).resolve()
+        project_path = Path(__file__).resolve().parents[3] / "knowledge-base"
+        for candidate in (project_path, Path("/knowledge-base"), Path("/app/knowledge-base")):
+            if candidate.is_dir():
+                return candidate
+        return project_path
 
     @property
     def resolved_database_url(self) -> str:

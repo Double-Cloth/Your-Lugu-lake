@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 import json
 from pathlib import Path
 import shutil
+from app.services.knowledge_base import location_directory, write_json_atomically
 from datetime import datetime
 
 from app.api.deps import csrf_protect, require_admin
@@ -16,21 +17,7 @@ from app.schemas.location import LocationCreate, LocationOut, LocationUpdate
 router = APIRouter(prefix="/api/locations", tags=["locations"])
 admin_router = APIRouter(prefix="/api/admin/locations", tags=["admin-locations"])
 
-def _resolve_kb_path() -> Path:
-    """Resolve knowledge-base path for docker and local deployments."""
-    candidates = [
-        Path("/knowledge-base"),
-        Path("/app/knowledge-base"),
-        Path(__file__).resolve().parents[3] / "knowledge-base",
-    ]
-    for path in candidates:
-        if path.exists() and path.is_dir():
-            return path
-    return candidates[0]
-
-
-# 知识库路径配置
-KB_PATH = _resolve_kb_path()
+KB_PATH = settings.knowledge_base_path
 
 
 def _normalize_category(raw_value: str) -> str:
@@ -96,8 +83,9 @@ def _delete_qrcode_file(qr_url: str) -> bool:
     if relative_path.startswith("uploads/"):
         relative_path = relative_path[len("uploads/"):]
 
-    file_path = Path(settings.upload_dir) / relative_path
-    if not file_path.exists() or not file_path.is_file():
+    upload_root = Path(settings.upload_dir).resolve()
+    file_path = (upload_root / relative_path).resolve()
+    if not file_path.is_relative_to(upload_root) or not file_path.exists() or not file_path.is_file():
         return False
 
     try:
@@ -125,8 +113,7 @@ def _load_kb_index(index_path: Path) -> dict:
 
 def _save_kb_index(index_path: Path, data: dict) -> None:
     data["lastUpdated"] = datetime.now().strftime("%Y-%m-%d")
-    with index_path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    write_json_atomically(index_path, data)
 
 
 def _resolve_kb_slug_for_location(location: Location) -> str | None:
@@ -137,20 +124,12 @@ def _resolve_kb_slug_for_location(location: Location) -> str | None:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("id") == location.id:
-            slug = str(entry.get("slug") or "").strip()
-            if slug:
-                return slug
-
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
         if str(entry.get("name") or "").strip() == location.name:
             slug = str(entry.get("slug") or "").strip()
             if slug:
                 return slug
 
-    # 兜底：扫描目录读取 info.json 按名称/ID 匹配
+    # 兼容索引中缺少名称的旧数据，按详情名称匹配。
     locations_root = KB_PATH / "locations"
     if not locations_root.exists() or not locations_root.is_dir():
         return None
@@ -164,7 +143,7 @@ def _resolve_kb_slug_for_location(location: Location) -> str | None:
         try:
             with info_path.open("r", encoding="utf-8") as f:
                 info = json.load(f)
-            if info.get("id") == location.id or str(info.get("name") or "").strip() == location.name:
+            if str(info.get("name") or "").strip() == location.name:
                 return subdir.name
         except Exception:
             continue
@@ -183,10 +162,9 @@ def _handle_remove_readonly(func, path, exc):
     else:
         raise
 
-def _delete_location_from_kb(location: Location, preferred_slug: str | None = None) -> dict:
+def _delete_location_from_kb(location: Location, slug: str | None) -> dict:
     index_path = KB_PATH / "locations" / "index.json"
     data = _load_kb_index(index_path)
-    slug = str(preferred_slug or "").strip() or _resolve_kb_slug_for_location(location)
 
     removed_index = False
     if data.get("locations"):
@@ -207,8 +185,7 @@ def _delete_location_from_kb(location: Location, preferred_slug: str | None = No
                 if not (
                     isinstance(entry, dict)
                     and (
-                        entry.get("id") == location.id
-                        or str(entry.get("name") or "").strip() == location.name
+                        str(entry.get("name") or "").strip() == location.name
                     )
                 )
             ]
@@ -216,7 +193,7 @@ def _delete_location_from_kb(location: Location, preferred_slug: str | None = No
 
     removed_dir = False
     if slug:
-        target_dir = KB_PATH / "locations" / slug
+        target_dir = location_directory(KB_PATH, slug)
         if target_dir.exists() and target_dir.is_dir():
             shutil.rmtree(target_dir, onerror=_handle_remove_readonly)
             removed_dir = True
@@ -235,43 +212,6 @@ def _delete_location_from_kb(location: Location, preferred_slug: str | None = No
 @router.get("", response_model=list[LocationOut])
 def list_locations(db: Session = Depends(get_db)):
     return db.query(Location).order_by(Location.id.asc()).all()
-
-
-@router.get("/knowledge-base/{slug}")
-def get_knowledge_base_location(slug: str):
-    """
-    获取知识库景点详细信息
-    
-    Args:
-        slug: 景点标识 (如 'lugu-lake')
-    
-    Returns:
-        景点详细信息 JSON
-    """
-    try:
-        info_path = KB_PATH / "locations" / slug / "info.json"
-        if not info_path.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, 
-                detail=f"Knowledge base location not found: {slug}"
-            )
-        
-        with open(info_path, "r", encoding="utf-8") as f:
-            location_data = json.load(f)
-        
-        return location_data
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Invalid JSON in knowledge base location: {slug}"
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error loading knowledge base location: {str(e)}"
-        )
 
 
 @router.get("/knowledge-base/index")
@@ -296,6 +236,45 @@ def get_knowledge_base_locations_index():
         )
 
 
+@router.get("/knowledge-base/{slug}")
+def get_knowledge_base_location(slug: str):
+    """
+    获取知识库景点详细信息
+    
+    Args:
+        slug: 景点标识 (如 'lugu-lake')
+    
+    Returns:
+        景点详细信息 JSON
+    """
+    try:
+        info_path = location_directory(KB_PATH, slug) / "info.json"
+        if not info_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, 
+                detail=f"Knowledge base location not found: {slug}"
+            )
+        
+        with open(info_path, "r", encoding="utf-8") as f:
+            location_data = json.load(f)
+        
+        return location_data
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid JSON in knowledge base location: {slug}"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="景点不存在") from exc
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error loading knowledge base location: {str(e)}"
+        )
+
+
 @router.get("/knowledge-base/{slug}/images")
 def get_knowledge_base_location_images(slug: str):
     """
@@ -308,7 +287,7 @@ def get_knowledge_base_location_images(slug: str):
         图片文件名列表
     """
     try:
-        images_path = KB_PATH / "locations" / slug / "images"
+        images_path = location_directory(KB_PATH, slug) / "images"
         if not images_path.exists():
             return {"images": []}
         
@@ -322,6 +301,8 @@ def get_knowledge_base_location_images(slug: str):
             "images": image_files,
             "basePath": f"/knowledge-base/locations/{slug}/images/"
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="景点不存在") from exc
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -406,17 +387,16 @@ def delete_location(
     if qr_record and qr_record.qr_code_url:
         qr_urls.append(qr_record.qr_code_url)
 
-    deleted_qr_files = 0
-    for qr_url in set(qr_urls):
-        if _delete_qrcode_file(qr_url):
-            deleted_qr_files += 1
+    slug = _resolve_kb_slug_for_location(location)
+    if kb_slug and kb_slug != slug:
+        raise HTTPException(status_code=409, detail="景点与知识库记录不一致，请刷新后重试")
 
     # 避免外键冲突：先删除关联表，再删除景点。
     deleted_footprints = db.query(Footprint).filter(Footprint.location_id == location.id).delete()
     deleted_qrcodes = db.query(QrCode).filter(QrCode.location_id == location.id).delete()
 
     try:
-        kb_deleted = _delete_location_from_kb(location, preferred_slug=kb_slug)
+        kb_deleted = _delete_location_from_kb(location, slug)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -425,6 +405,7 @@ def delete_location(
 
     db.delete(location)
     db.commit()
+    deleted_qr_files = sum(_delete_qrcode_file(qr_url) for qr_url in set(qr_urls))
     return {
         "ok": True,
         "deleted": {

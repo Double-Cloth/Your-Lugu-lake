@@ -18,8 +18,7 @@ from app.db.session import SessionLocal
 from app.models.knowledge_vector_store import KnowledgeVectorChunk, KnowledgeVectorStoreMeta
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-KNOWLEDGE_BASE_ROOT = PROJECT_ROOT / "knowledge-base"
+KNOWLEDGE_BASE_ROOT = settings.knowledge_base_path
 logger = logging.getLogger(__name__)
 
 

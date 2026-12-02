@@ -1,61 +1,101 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import fs from "node:fs";
+import { createReadStream } from "node:fs";
+import { cp, lstat, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+const mediaTypes = {
+  ".json": "application/json; charset=utf-8",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+};
+
+async function buildLocationIndex(root) {
+  const dir = path.join(root, "locations");
+  const index = JSON.parse(await readFile(path.join(dir, "index.json"), "utf8"));
+  const locations = await Promise.all(index.locations.map(async (entry) => {
+    // 目录由运营端维护，历史数据可能暂缺详情。保留索引记录供客户端回退。
+    if (!entry?.slug || path.basename(entry.slug) !== entry.slug || entry.slug.startsWith(".")) return entry;
+    try {
+      const detail = JSON.parse(await readFile(path.join(dir, entry.slug, "info.json"), "utf8"));
+      return { ...detail, ...entry };
+    } catch {
+      return entry;
+    }
+  }));
+  return JSON.stringify({ ...index, locations });
+}
+
 function knowledgeBaseStaticPlugin() {
+  let root;
   return {
     name: "knowledge-base-static",
+    configResolved(config) {
+      root = path.resolve(config.root, "../knowledge-base");
+    },
     configureServer(server) {
-      server.middlewares.use("/knowledge-base", (req, res, next) => {
-        const reqPath = (req.url || "/").split("?")[0];
-        const safePath = decodeURIComponent(reqPath).replace(/^\/+/, "");
-        const kbRoot = path.resolve(server.config.root, "../knowledge-base");
-        const filePath = path.resolve(kbRoot, safePath);
-
-        if (!filePath.startsWith(kbRoot)) {
-          res.statusCode = 403;
-          res.end("Forbidden");
+      server.middlewares.use("/knowledge-base", async (req, res) => {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405, { Allow: "GET, HEAD" }).end();
           return;
         }
-
-        let targetPath = filePath;
         try {
-          const stat = fs.statSync(targetPath);
-          if (stat.isDirectory()) {
-            targetPath = path.join(targetPath, "index.json");
+          const url = decodeURIComponent((req.url || "/").split("?")[0]);
+          let target = await realpath(path.resolve(root, "." + url));
+          let info = await stat(target);
+          if (info.isDirectory()) {
+            target = await realpath(path.join(target, "index.json"));
+            info = await stat(target);
           }
-        } catch {
-          res.statusCode = 404;
-          res.end("Not found");
-          return;
-        }
-
-        fs.readFile(targetPath, (err, data) => {
-          if (err) {
-            res.statusCode = 404;
-            res.end("Not found");
+          const relative = path.relative(root, target);
+          const type = mediaTypes[path.extname(target).toLowerCase()];
+          if (relative.startsWith(".." + path.sep) || path.isAbsolute(relative) || !type || !info.isFile()) {
+            res.writeHead(404).end();
             return;
           }
-
-          const ext = path.extname(targetPath).toLowerCase();
-          if (ext === ".json") {
-            res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Content-Type", type);
+          res.setHeader("Cache-Control", "no-cache");
+          if (relative === path.join("locations", "index.json")) {
+            res.end(req.method === "HEAD" ? undefined : await buildLocationIndex(root));
+            return;
           }
-          if (ext === ".jpg" || ext === ".jpeg") {
-            res.setHeader("Content-Type", "image/jpeg");
+          const etag = 'W/"' + info.size + "-" + Math.trunc(info.mtimeMs) + '"';
+          res.setHeader("ETag", etag);
+          if (req.headers["if-none-match"] === etag) {
+            res.writeHead(304).end();
+            return;
           }
-          if (ext === ".png") {
-            res.setHeader("Content-Type", "image/png");
+          res.setHeader("Content-Length", info.size);
+          if (req.method === "HEAD") {
+            res.end();
+            return;
           }
-          if (ext === ".webp") {
-            res.setHeader("Content-Type", "image/webp");
-          }
-
-          res.statusCode = 200;
-          res.end(data);
-        });
+          const stream = createReadStream(target);
+          res.on("close", () => stream.destroy());
+          stream.on("error", () => res.destroy()).pipe(res);
+        } catch (error) {
+          const status = error instanceof URIError ? 400 : 404;
+          res.writeHead(status).end();
+        }
       });
+    },
+    async writeBundle({ dir }) {
+      const dest = path.join(dir, "knowledge-base");
+      await cp(root, dest, {
+        recursive: true,
+        filter: async (src) => {
+          const info = await lstat(src);
+          return info.isDirectory() || (info.isFile() && Boolean(mediaTypes[path.extname(src).toLowerCase()]));
+        },
+      });
+      await writeFile(path.join(dest, "locations", "index.json"), await buildLocationIndex(root));
     },
   };
 }

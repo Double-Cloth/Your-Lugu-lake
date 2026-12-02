@@ -41,6 +41,7 @@ from app.schemas.admin import (
     UserOut,
     QrCodeOut,
 )
+from app.services.knowledge_base import location_directory, write_json_atomically
 from app.services.llm_service import chat
 
 logger = logging.getLogger(__name__)
@@ -51,9 +52,7 @@ router = APIRouter(
     dependencies=[Depends(require_admin), Depends(csrf_protect)],
 )
 
-KB_PATH = Path("/knowledge-base")
-if not KB_PATH.exists():
-    KB_PATH = Path(__file__).resolve().parents[3] / "knowledge-base"
+KB_PATH = settings.knowledge_base_path
 
 
 def _normalize_category(raw_value: str) -> str:
@@ -1342,7 +1341,7 @@ def _write_location_to_kb(location_data: dict, db: Session, extracted_images: li
         slug = location_data.get("slug", _generate_slug_from_name(name))
         
         # 创建景点目录
-        location_dir = KB_PATH / "locations" / slug
+        location_dir = location_directory(KB_PATH, slug)
         location_dir.mkdir(parents=True, exist_ok=True)
 
         # 创建/复用 images 目录，尽量保留既有图片
@@ -1444,8 +1443,7 @@ def _write_location_to_kb(location_data: dict, db: Session, extracted_images: li
         
         # 写入info.json
         info_path = location_dir / "info.json"
-        with info_path.open("w", encoding="utf-8") as f:
-            json.dump(info_json, f, ensure_ascii=False, indent=2)
+        write_json_atomically(info_path, info_json)
         
         # 更新locations/index.json
         index_path = KB_PATH / "locations" / "index.json"
@@ -1467,8 +1465,7 @@ def _write_location_to_kb(location_data: dict, db: Session, extracted_images: li
         
         index_data["lastUpdated"] = datetime.now().strftime("%Y-%m-%d")
         
-        with index_path.open("w", encoding="utf-8") as f:
-            json.dump(index_data, f, ensure_ascii=False, indent=2)
+        write_json_atomically(index_path, index_data)
         
         if imported_image_count > 0:
             return True, f"景点 '{name}' (ID: {next_id}) 已添加到知识库，并导入 {imported_image_count} 张图片"
