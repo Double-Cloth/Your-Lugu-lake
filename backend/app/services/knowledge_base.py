@@ -3,6 +3,11 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from sqlalchemy import text, update
+from sqlalchemy.orm import Session
+
+from app.models.location import Location
+
 
 def location_directory(root: Path, slug: str) -> Path:
     """限定索引及管理操作使用的景点目录。"""
@@ -26,3 +31,22 @@ def write_json_atomically(target: Path, data: dict) -> None:
         temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def read_location_index(path: Path) -> dict:
+    if not path.exists():
+        return {"version": "1.0.0", "locations": []}
+    with path.open(encoding="utf-8") as source:
+        data = json.load(source)
+    if not isinstance(data, dict) or not isinstance(data.get("locations"), list):
+        raise ValueError("景点索引格式有误")
+    return data
+
+
+def lock_location_index(db: Session) -> None:
+    """让共享同一数据库的管理进程按顺序修改知识库目录，事务结束时自动释放。"""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('lugu:locations:index'))"))
+    else:
+        # SQLite 的写事务已具备数据库级互斥；空更新只申请写锁。
+        db.execute(update(Location).where(False).values(name=Location.name))

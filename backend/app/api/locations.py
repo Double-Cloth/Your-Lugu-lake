@@ -3,7 +3,6 @@ from sqlalchemy.orm import Session
 import json
 from pathlib import Path
 import shutil
-from app.services.knowledge_base import location_directory, write_json_atomically
 from datetime import datetime
 
 from app.api.deps import csrf_protect, require_admin
@@ -13,6 +12,7 @@ from app.models.footprint import Footprint
 from app.models.location import Location
 from app.models.qrcode import QrCode
 from app.schemas.location import LocationCreate, LocationOut, LocationUpdate
+from app.services.knowledge_base import location_directory, lock_location_index, read_location_index, write_json_atomically
 
 router = APIRouter(prefix="/api/locations", tags=["locations"])
 admin_router = APIRouter(prefix="/api/admin/locations", tags=["admin-locations"])
@@ -95,22 +95,6 @@ def _delete_qrcode_file(qr_url: str) -> bool:
         return False
 
 
-def _load_kb_index(index_path: Path) -> dict:
-    if not index_path.exists():
-        return {"version": "1.0.0", "locations": []}
-
-    try:
-        with index_path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {"version": "1.0.0", "locations": []}
-        if not isinstance(data.get("locations"), list):
-            data["locations"] = []
-        return data
-    except Exception:
-        return {"version": "1.0.0", "locations": []}
-
-
 def _save_kb_index(index_path: Path, data: dict) -> None:
     data["lastUpdated"] = datetime.now().strftime("%Y-%m-%d")
     write_json_atomically(index_path, data)
@@ -118,7 +102,7 @@ def _save_kb_index(index_path: Path, data: dict) -> None:
 
 def _resolve_kb_slug_for_location(location: Location) -> str | None:
     index_path = KB_PATH / "locations" / "index.json"
-    data = _load_kb_index(index_path)
+    data = read_location_index(index_path)
     entries = data.get("locations", [])
 
     for entry in entries:
@@ -164,7 +148,7 @@ def _handle_remove_readonly(func, path, exc):
 
 def _delete_location_from_kb(location: Location, slug: str | None) -> dict:
     index_path = KB_PATH / "locations" / "index.json"
-    data = _load_kb_index(index_path)
+    data = read_location_index(index_path)
 
     removed_index = False
     if data.get("locations"):
@@ -184,9 +168,7 @@ def _delete_location_from_kb(location: Location, slug: str | None) -> dict:
                 for entry in data["locations"]
                 if not (
                     isinstance(entry, dict)
-                    and (
-                        str(entry.get("name") or "").strip() == location.name
-                    )
+                    and str(entry.get("name") or "").strip() == location.name
                 )
             ]
         removed_index = len(data["locations"]) != original_len
@@ -387,6 +369,7 @@ def delete_location(
     if qr_record and qr_record.qr_code_url:
         qr_urls.append(qr_record.qr_code_url)
 
+    lock_location_index(db)
     slug = _resolve_kb_slug_for_location(location)
     if kb_slug and kb_slug != slug:
         raise HTTPException(status_code=409, detail="景点与知识库记录不一致，请刷新后重试")

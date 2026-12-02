@@ -41,7 +41,7 @@ from app.schemas.admin import (
     UserOut,
     QrCodeOut,
 )
-from app.services.knowledge_base import location_directory, write_json_atomically
+from app.services.knowledge_base import location_directory, lock_location_index, read_location_index, write_json_atomically
 from app.services.llm_service import chat
 
 logger = logging.getLogger(__name__)
@@ -358,8 +358,22 @@ def list_users(
         query = query.filter(User.username.ilike(f"%{search}%"))
     
     total = query.count()
-    users = query.order_by(desc(User.created_at)).offset((page - 1) * per_page).limit(per_page).all()
+    users = query.order_by(desc(User.created_at), desc(User.id)).offset((page - 1) * per_page).limit(per_page).all()
     
+    recent = datetime.utcnow() - timedelta(days=7)
+    counts = (
+        db.query(
+            Footprint.user_id,
+            func.count(Footprint.id).label("visits"),
+            func.count(func.distinct(Footprint.location_id)).label("places"),
+            func.max(Footprint.check_in_time).label("latest"),
+            func.count(Footprint.id).filter(Footprint.check_in_time >= recent).label("recent"),
+        )
+        .filter(Footprint.user_id.in_([user.id for user in users]))
+        .group_by(Footprint.user_id).all()
+    ) if users else []
+    by_user = {row.user_id: row for row in counts}
+
     return {
         "total": total,
         "page": page,
@@ -370,15 +384,10 @@ def list_users(
                 "username": u.username,
                 "role": u.role,
                 "created_at": u.created_at.isoformat(),
-                "total_footprints": db.query(func.count(Footprint.id)).filter(Footprint.user_id == u.id).scalar() or 0,
-                "total_locations_visited": db.query(func.count(func.distinct(Footprint.location_id))).filter(Footprint.user_id == u.id).scalar() or 0,
-                "last_checkin": (
-                    db.query(func.max(Footprint.check_in_time)).filter(Footprint.user_id == u.id).scalar()
-                ),
-                "checkins_last_7_days": db.query(func.count(Footprint.id)).filter(
-                    Footprint.user_id == u.id,
-                    Footprint.check_in_time >= datetime.utcnow() - timedelta(days=7),
-                ).scalar() or 0,
+                "total_footprints": by_user[u.id].visits if u.id in by_user else 0,
+                "total_locations_visited": by_user[u.id].places if u.id in by_user else 0,
+                "last_checkin": by_user[u.id].latest if u.id in by_user else None,
+                "checkins_last_7_days": by_user[u.id].recent if u.id in by_user else 0,
             }
             for u in users
         ],
@@ -392,48 +401,38 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db)):
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
-    footprints = (
-        db.query(Footprint)
+    visits = (
+        db.query(Footprint, Location.name)
+        .outerjoin(Location, Location.id == Footprint.location_id)
         .filter(Footprint.user_id == user_id)
-        .order_by(desc(Footprint.check_in_time))
+        .order_by(desc(Footprint.check_in_time), desc(Footprint.id))
         .all()
     )
-    locations_visited = db.query(func.count(func.distinct(Footprint.location_id))).filter(
-        Footprint.user_id == user_id
-    ).scalar() or 0
-    
-    last_checkin_record = db.query(Footprint).filter(Footprint.user_id == user_id).order_by(
-        desc(Footprint.check_in_time)
-    ).first()
-    
+    now = datetime.utcnow()
+    week = now - timedelta(days=7)
+    month = now - timedelta(days=30)
     return {
         "id": user.id,
         "username": user.username,
         "role": user.role,
         "created_at": user.created_at.isoformat(),
-        "total_footprints": len(footprints),
-        "total_locations_visited": locations_visited,
-        "last_checkin": last_checkin_record.check_in_time.isoformat() if last_checkin_record else None,
-        "checkins_last_7_days": db.query(func.count(Footprint.id)).filter(
-            Footprint.user_id == user_id,
-            Footprint.check_in_time >= datetime.utcnow() - timedelta(days=7),
-        ).scalar() or 0,
-        "checkins_last_30_days": db.query(func.count(Footprint.id)).filter(
-            Footprint.user_id == user_id,
-            Footprint.check_in_time >= datetime.utcnow() - timedelta(days=30),
-        ).scalar() or 0,
+        "total_footprints": len(visits),
+        "total_locations_visited": len({fp.location_id for fp, _ in visits}),
+        "last_checkin": visits[0][0].check_in_time.isoformat() if visits else None,
+        "checkins_last_7_days": sum(fp.check_in_time >= week for fp, _ in visits),
+        "checkins_last_30_days": sum(fp.check_in_time >= month for fp, _ in visits),
         "footprints": [
             {
                 "id": fp.id,
                 "location_id": fp.location_id,
-                "location_name": (db.query(Location.name).filter(Location.id == fp.location_id).scalar() or ""),
+                "location_name": location_name or "",
                 "check_in_time": fp.check_in_time.isoformat(),
                 "gps_lat": fp.gps_lat,
                 "gps_lon": fp.gps_lon,
                 "mood_text": fp.mood_text,
                 "photo_url": fp.photo_url,
             }
-            for fp in footprints
+            for fp, location_name in visits
         ],
     }
 
@@ -1168,6 +1167,9 @@ def _call_dashscope_for_locations(chunk_text: str, known_names: list[str]) -> li
 def _parse_locations_from_file_with_ai(file_content: str) -> list[dict]:
     """使用AI解析文件内容并提取景点信息"""
 
+    if not settings.dashscope_api_key:
+        return []
+
     try:
         chunks = _split_text_for_ai(file_content)
         if not chunks:
@@ -1307,39 +1309,28 @@ def _build_locations_from_text_fallback(file_text: str, file_name: str = "") -> 
         )
     return items
 
-def _generate_next_location_id(db: Session, offset: int = 0) -> int:
-    """生成下一个景点ID"""
-    db_max_id = db.query(func.max(Location.id)).scalar() or 0
-
-    kb_max_id = 0
-    index_path = KB_PATH / "locations" / "index.json"
-    if index_path.exists():
-        try:
-            with index_path.open("r", encoding="utf-8") as f:
-                index_data = json.load(f)
-            entries = index_data.get("locations", []) if isinstance(index_data, dict) else []
-            for item in entries:
-                try:
-                    kb_max_id = max(kb_max_id, int((item or {}).get("id") or 0))
-                except Exception:
-                    continue
-        except Exception:
-            pass
-
-    return max(db_max_id, kb_max_id) + 1 + offset
-
-
-def _write_location_to_kb(location_data: dict, db: Session, extracted_images: list[bytes] | None = None, offset: int = 0) -> tuple[bool, str]:
+def _write_location_to_kb(location_data: dict, db: Session, extracted_images: list[bytes] | None = None) -> tuple[bool, str]:
     """将景点信息写入知识库"""
     try:
         name = location_data.get("name", "").strip()
         if not name:
             return False, "景点名称不能为空"
         
-        # 生成ID和slug
-        next_id = _generate_next_location_id(db, offset)
-        slug = location_data.get("slug", _generate_slug_from_name(name))
-        
+        index_path = KB_PATH / "locations" / "index.json"
+        index_data = read_location_index(index_path)
+        entries = index_data["locations"]
+        slug = location_data.get("slug") or _generate_slug_from_name(name)
+        existing = next((item for item in entries if item.get("name") == name), None)
+        if existing is not None:
+            slug = existing["slug"]
+            next_id = int(existing["id"])
+        else:
+            if any(item.get("slug") == slug for item in entries):
+                return False, "景点标识已被其他景点使用"
+            known_ids = [int(item["id"]) for item in entries if str(item.get("id", "")).isdigit()]
+            db_max_id = db.query(func.max(Location.id)).scalar() or 0
+            next_id = max(db_max_id, max(known_ids, default=0)) + 1
+
         # 创建景点目录
         location_dir = location_directory(KB_PATH, slug)
         location_dir.mkdir(parents=True, exist_ok=True)
@@ -1445,18 +1436,7 @@ def _write_location_to_kb(location_data: dict, db: Session, extracted_images: li
         info_path = location_dir / "info.json"
         write_json_atomically(info_path, info_json)
         
-        # 更新locations/index.json
-        index_path = KB_PATH / "locations" / "index.json"
-        try:
-            with index_path.open("r", encoding="utf-8") as f:
-                index_data = json.load(f)
-        except Exception:
-            index_data = {"version": "1.0.0", "locations": []}
-        
-        # 检查是否已存在
-        if not any(item.get("slug") == slug for item in index_data.get("locations", [])):
-            if "locations" not in index_data:
-                index_data["locations"] = []
+        if existing is None:
             index_data["locations"].append({
                 "slug": slug,
                 "id": next_id,
@@ -1511,7 +1491,7 @@ def _extract_text_and_images_from_pdf(file_bytes: bytes) -> tuple[str, list[byte
         return "", []
 
 @router.post("/locations/import-from-file")
-async def import_locations_from_file(
+def import_locations_from_file(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -1523,7 +1503,10 @@ async def import_locations_from_file(
     """
     try:
         # 读取文件内容
-        content = await file.read()
+        max_bytes = 20 * 1024 * 1024
+        content = file.file.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise HTTPException(status_code=413, detail="导入文件不能超过 20 MB")
         extracted_images: list[bytes] = []
         # 根据文件类型提取文本
         file_name = file.filename or ""
@@ -1583,8 +1566,9 @@ async def import_locations_from_file(
         
         # 逐个写入知识库
         results = []
-        for i, location_data in enumerate(locations):
-            success, message = _write_location_to_kb(location_data, db, extracted_images=extracted_images, offset=i)
+        lock_location_index(db)
+        for location_data in locations:
+            success, message = _write_location_to_kb(location_data, db, extracted_images=extracted_images)
             results.append({
                 "name": location_data.get("name"),
                 "success": success,
